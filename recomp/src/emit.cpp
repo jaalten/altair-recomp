@@ -213,7 +213,7 @@ void flag_effects(Insn& i) {
     case Xfer::Call:
     case Xfer::CallImport:
     case Xfer::CallIndirect:
-        // Flags are not preserved across calls; nothing may read them after.
+        // Flags are not preserved across calls, except those a FlagAbi names.
         i.def = ALL;
         return;
     default:
@@ -355,6 +355,11 @@ public:
         if (passes_flags())
             line("c.eflags = (c.eflags & ~0x8d5u) | (uint32_t)cf | (uint32_t)pf << 2 | (uint32_t)zf << 6 | "
                  "(uint32_t)sf << 7 | (uint32_t)of << 11;");
+    }
+
+    void load_flags() {
+        line("cf = c.eflags & 1; pf = c.eflags >> 2 & 1; zf = c.eflags >> 6 & 1; sf = c.eflags >> 7 & 1; "
+             "of = c.eflags >> 11 & 1;");
     }
 
     void push_return(const Insn& i) {
@@ -1739,14 +1744,78 @@ std::string cache_registers(std::string& body) {
     return decl;
 }
 
+FlagFacts flag_facts(DecodedFunction& fn, const FlagAbi& abi) {
+    FlagFacts facts;
+    auto flags_in = [&](uint32_t f) -> uint8_t {
+        auto it = abi.in.find(f);
+        return it == abi.in.end() ? 0 : it->second;
+    };
+    const bool returns_flags = abi.out.count(fn.start);
+    // Other functions this instruction hands over to for good.
+    auto leaves_to = [&](const Insn& i) {
+        std::vector<uint32_t> to;
+        if (i.xfer == Xfer::TailCall || i.xfer == Xfer::CondTailCall) to.push_back(i.target);
+        if (i.falls_through && fn.falls_into.count(i.addr + i.in.length)) to.push_back(i.addr + i.in.length);
+        for (uint32_t t : i.cases)
+            if (!fn.insns.count(t)) to.push_back(t);
+        return to;
+    };
+    for (auto& [a, i] : fn.insns) {
+        i.use = i.def = i.may_def = i.live_out = 0;
+        flag_effects(i);
+        if (i.xfer == Xfer::Call) i.use |= flags_in(i.target);
+    }
+    auto live_in = [&](uint32_t s) -> uint8_t {
+        auto it = fn.insns.find(s);
+        if (it == fn.insns.end()) return 0;
+        return it->second.use | (it->second.live_out & ~it->second.def);
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = fn.insns.rbegin(); it != fn.insns.rend(); ++it) {
+            Insn& i = it->second;
+            uint8_t live = 0;
+            if (i.falls_through) live |= live_in(i.addr + i.in.length);
+            if (i.xfer == Xfer::Jump || i.xfer == Xfer::CondJump) live |= live_in(i.target);
+            for (uint32_t t : i.cases) live |= live_in(t);
+            for (uint32_t t : leaves_to(i)) live |= flags_in(t);
+            if (returns_flags && i.in.mnemonic == ZYDIS_MNEMONIC_RET) live |= ALL;
+            if (live != i.live_out) i.live_out = live, changed = true;
+        }
+    }
+    facts.in = live_in(fn.start);
+    for (auto& [a, i] : fn.insns) {
+        if (i.xfer == Xfer::Call) {
+            facts.transfers.insert(i.target);
+            if (i.live_out) facts.out.insert(i.target);
+        }
+        for (uint32_t t : leaves_to(i)) {
+            facts.transfers.insert(t);
+            if (returns_flags) facts.out.insert(t);
+        }
+        i.use = i.def = i.may_def = i.live_out = 0;
+    }
+    return facts;
+}
+
 EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Image* image,
-                         const std::string& comment) {
+                         const std::string& comment, const FlagAbi* abi) {
     if (!fn.errors.empty()) die("%s: %s", cname.c_str(), fn.errors.front().c_str());
     const bool pe = image && image->is_pe();
-    for (auto& [a, i] : fn.insns) flag_effects(i);
+    const bool returns_flags = pe && abi && abi->out.count(fn.start);
+    // A direct call that hands the flags over, or reads the callee's after it.
+    auto passes_in = [&](const Insn& i) { return pe && abi && i.xfer == Xfer::Call && abi->in.count(i.target); };
+    auto reads_out = [&](const Insn& i) {
+        return pe && abi && i.xfer == Xfer::Call && i.live_out && abi->out.count(i.target);
+    };
+    for (auto& [a, i] : fn.insns) {
+        flag_effects(i);
+        if (passes_in(i)) i.use = ALL;
+    }
 
     // Backward flag liveness to a fixed point. Flags are dead after ret, tail
-    // calls, and calls (callers never read flags a callee left behind).
+    // calls, and calls (callers never read flags a callee left behind), except
+    // where the FlagAbi says otherwise.
     auto live_in = [&](uint32_t s) -> uint8_t {
         auto it = fn.insns.find(s);
         if (it == fn.insns.end()) return 0;
@@ -1764,6 +1833,7 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
                 live |= ALL;
             if (i.xfer == Xfer::Jump || i.xfer == Xfer::CondJump) live |= live_in(i.target);
             for (uint32_t t : i.cases) live |= live_in(t);
+            if (returns_flags && i.in.mnemonic == ZYDIS_MNEMONIC_RET) live |= ALL;
             if (live != i.live_out) {
                 i.live_out = live;
                 changed = true;
@@ -1789,7 +1859,9 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
     for (auto& [a, i] : fn.insns) {
         if (jumped_to.count(a)) body += fmt("L_%08x:\n", a);
         body += fmt("    // %08x: %s\n    {\n", a, i.text.c_str());
+        if (passes_in(i) || (returns_flags && i.in.mnemonic == ZYDIS_MNEMONIC_RET)) em.store_flags();
         em.insn(i);
+        if (reads_out(i)) em.load_flags();
         if (i.falls_through && fn.falls_into.count(a + i.in.length)) {
             // PE: the code runs on into the next function, as if tail-calling it.
             em.store_flags();

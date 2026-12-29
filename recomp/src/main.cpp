@@ -107,6 +107,35 @@ static int image_mode(const std::string& path, std::vector<std::string> roots,
     size_t insns = 0;
     int indirect_calls = 0;
     std::set<uint32_t> via_vtables;
+
+    // PE: which functions pass flags to each other, to a fixed point. Few do,
+    // so only the functions next to a new finding are decoded again.
+    FlagAbi abi;
+    if (image.is_pe()) {
+        std::map<uint32_t, std::set<uint32_t>> users;  // function -> those that transfer to it
+        std::set<uint32_t> todo;
+        for (const Function& f : image.functions())
+            if (!overridden.count(f.addr)) todo.insert(f.addr);
+        while (!todo.empty()) {
+            const uint32_t a = *todo.begin();
+            todo.erase(todo.begin());
+            const Function* f = image.function_at(a);
+            if (!f) continue;
+            DecodedFunction fn = decode_image_function(image, *f);
+            if (!fn.errors.empty() || !fn.insns.count(fn.start)) continue;
+            const FlagFacts facts = flag_facts(fn, abi);
+            for (uint32_t t : facts.transfers) users[t].insert(a);
+            if (facts.in && (abi.in[a] | facts.in) != abi.in[a]) {
+                abi.in[a] |= facts.in;
+                todo.insert(users[a].begin(), users[a].end());
+            }
+            for (uint32_t t : facts.out)
+                if (!overridden.count(t) && abi.out.insert(t).second) todo.insert(t);
+        }
+        std::fprintf(stderr, "flags cross calls: %zu functions read their caller's, %zu return theirs\n",
+                     abi.in.size(), abi.out.size());
+    }
+
     while (!work.empty()) {
         const uint32_t a = work.back();
         work.pop_back();
@@ -118,7 +147,7 @@ static int image_mode(const std::string& path, std::vector<std::string> roots,
         insns += fn.insns.size();
         EmitResult r;
         try {
-            r = emit_function(fn, func_symbol(a), &image, demangle(f->name));
+            r = emit_function(fn, func_symbol(a), &image, demangle(f->name), &abi);
         } catch (const EmitError& e) {
             std::string why = e.what();
             for (char& ch : why)

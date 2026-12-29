@@ -1,6 +1,7 @@
 #pragma once
 // C++ code generation for decoded i386 functions.
 #include <cstdint>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -31,10 +32,26 @@ std::string import_symbol(const std::string& dyld_name); // "_read$UNIX2003" -> 
 std::string override_symbol(const std::string& symbol);
 std::string demangle(const std::string& mangled);
 
+// Flags that cross function boundaries (PE). Compiled code never reads flags a
+// callee left behind, but the hand-written helpers of MSVC's CRT do: _CIsqrt and
+// its relatives test their operand in one function and branch on ZF in the next
+// one they call. Only the functions listed here pass flags along.
+struct FlagAbi {
+    std::map<uint32_t, uint8_t> in;  // reads these flags of its caller before setting them
+    std::set<uint32_t> out;          // its flags are read after it returns
+};
+// What one function needs of the others, given what is known of them so far.
+struct FlagFacts {
+    uint8_t in = 0;                // flags it reads before setting them
+    std::set<uint32_t> out;        // functions that must return their flags to it
+    std::set<uint32_t> transfers;  // functions it calls, jumps to or runs into
+};
+FlagFacts flag_facts(DecodedFunction& fn, const FlagAbi& abi);
+
 // Translates `fn` into `void cname(scimitar::Context& c)`. `image` resolves calls
 // and import stubs; it may be null for self-contained code. Throws EmitError
 // for code it cannot translate.
 EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Image* image,
-                         const std::string& comment);
+                         const std::string& comment, const FlagAbi* abi = nullptr);
 
 }  // namespace recomp
