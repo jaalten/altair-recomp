@@ -48,6 +48,11 @@ bool pad_state(PadState* out);
 void input_frame(uint64_t frame);
 uint64_t presented_frames();  // the last frame input_frame saw (the F6 overlay's frame rate)
 void pad_frame(uint64_t frame);
+// For games that listen to one chosen input device only: called once per
+// presented frame, with whether the pad, or the keyboard or a mouse button,
+// was used since the last one.
+void on_input_used(void (*f)(bool pad, bool keys));
+bool take_keys_used();  // a key or a mouse button went down since the last call
 
 // DirectInput's view: DIK scan codes (256 bytes, 0x80 = down), and the mouse's
 // motion since the last read with its buttons.

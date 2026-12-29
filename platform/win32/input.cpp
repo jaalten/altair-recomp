@@ -16,6 +16,7 @@ std::mutex g_lock;
 uint8_t g_dik[256];
 double g_mx = 0, g_my = 0, g_mz = 0;
 uint8_t g_buttons[4];
+std::atomic<bool> g_keys_used{false};
 int g_cx = 640, g_cy = 360;
 
 // Mac virtual key codes to DirectInput scan codes (DIK_*).
@@ -40,10 +41,14 @@ void key_event(unsigned short mac_keycode, bool down) {
     if (!d) return;
     std::lock_guard<std::mutex> l(g_lock);
     g_dik[d] = down ? 0x80 : 0;
+    if (down) g_keys_used = true;
 }
+
+bool take_keys_used() { return g_keys_used.exchange(false); }
 
 void mouse_event(int type, double dx, double dy) {
     std::lock_guard<std::mutex> l(g_lock);
+    if (type == 1 || type == 3) g_keys_used = true;
     switch (type) {
     case 1: g_buttons[0] = 0x80; break;  // NSEventTypeLeftMouseDown
     case 2: g_buttons[0] = 0; break;

@@ -166,7 +166,24 @@ bool controller(Pad* out) {
 
 }  // namespace
 
+namespace {
+void (*g_input_used)(bool, bool) = nullptr;
+
+// Pressed or pushed past XInput's dead zones: a resting stick does not count.
+bool in_use(const PadState& p) {
+    const auto pushed = [](int16_t x, int16_t y, double zone) { return std::hypot((double)x, (double)y) > zone; };
+    return p.buttons || p.lt > 30 || p.rt > 30 || pushed(p.lx, p.ly, 7849) || pushed(p.rx, p.ry, 8689);
+}
+}  // namespace
+
+void on_input_used(void (*f)(bool, bool)) { g_input_used = f; }
+
 void pad_frame(uint64_t frame) {
+    if (g_input_used) {
+        PadState p;
+        const bool pad = pad_state(&p) && in_use(p);
+        g_input_used(pad, take_keys_used());
+    }
     if (!g_script_env) return;
     static const std::vector<Press> s = script();
     std::lock_guard<std::mutex> l(g_lock);

@@ -25,8 +25,39 @@
 #include "scimitar/image_loader.h"
 #include "scimitar/runtime.h"
 #include "win32.h"
+#include "win32_window.h"
 
 using namespace scimitar;
+
+namespace {
+
+// The game listens to one input device at a time (PadProxyPC: keyboard and
+// mouse profiles in slots 0-3, pads in 4-7) and changes it only from its
+// options, so a pad did nothing until it was chosen there. The device in use
+// is selected here, as the AC2 port does (games/common/shell_common.mm,
+// switch_input), in the field PadManagerNative::SelectPad (0x915f30) sets.
+void select_input(bool pad_used, bool keys_used) {
+    constexpr uint32_t kPadManager = 0x1a1e1e8, kSelected = 0x504, kSlot = 0x218, kPad = 8;
+    static uint32_t keyboard_slot = 0;
+    if (!pad_used && !keys_used) return;
+    const uint32_t manager = win32::rd(kPadManager);
+    const uint32_t data = manager ? win32::rd(manager + 4) : 0;
+    const uint32_t proxy = data ? win32::rd(data + 4) : 0;
+    if (!proxy) return;
+    uint32_t pad_slot = 0;
+    for (uint32_t k = 4; k < 8 && !pad_slot; k++)
+        if (win32::rd(proxy + kSelected + kSlot * k + kPad)) pad_slot = k;
+    if (!pad_slot) return;
+    const uint32_t selected = win32::rd(proxy + kSelected);
+    uint32_t want = selected;
+    if (pad_used && selected < 4) keyboard_slot = selected, want = pad_slot;
+    else if (keys_used && !pad_used && selected >= 4) want = keyboard_slot;
+    if (want == selected) return;
+    win32::trace("input: %s (slot %u)", want == pad_slot ? "pad" : "keyboard and mouse", want);
+    win32::wr(proxy + kSelected, want);
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     using game::kInfo;
@@ -62,6 +93,8 @@ int main(int argc, char** argv) {
     win32::load_process(mem, *image.image, exe, args);
     if (chdir(win32::process().host_dir.c_str()) != 0)
         fatal("cannot enter %s", win32::process().host_dir.c_str());
+
+    win32::on_input_used(select_input);
 
     // The game creates its window and pumps its messages on an engine thread
     // while its main thread waits, and AppKit only works on the host main
