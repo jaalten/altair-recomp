@@ -6,6 +6,8 @@
 // counted in presented frames like SCIMITAR_KEYS.
 #import <GameController/GameController.h>
 
+#include <algorithm>
+#include <cmath>
 #include <dlfcn.h>
 
 #include <atomic>
@@ -76,7 +78,9 @@ void apply(Pad& p, const std::string& c, bool on) {
 
 int16_t axis(float v) { return (int16_t)std::lround(std::fmax(-1.0f, std::fmin(1.0f, v)) * 32767.0f); }
 
-// The first extended gamepad. GameController lives on the main thread, which
+// Every extended gamepad, combined into one: some drivers add a virtual pad that
+// never reports input (Razer's shows up as an Xbox 360 controller), and
+// GameController lists them in no fixed order. GameController lives on the main thread, which
 // reads it 250 times a second into a snapshot; the game's thread only copies
 // the snapshot (a round trip to the main thread per poll slowed the game).
 std::mutex g_pad_lock;
@@ -108,11 +112,14 @@ void read_controller() {
             {g.buttonA, 0x1000}, {g.buttonB, 0x2000}, {g.buttonX, 0x4000}, {g.buttonY, 0x8000}};
         for (const auto& [b, bit] : buttons)
             if (b.pressed) p.buttons |= bit;
-        p.lt = (uint8_t)std::lround(g.leftTrigger.value * 255.0f);
-        p.rt = (uint8_t)std::lround(g.rightTrigger.value * 255.0f);
-        p.lx = axis(g.leftThumbstick.xAxis.value), p.ly = axis(g.leftThumbstick.yAxis.value);
-        p.rx = axis(g.rightThumbstick.xAxis.value), p.ry = axis(g.rightThumbstick.yAxis.value);
-        break;
+        p.lt = std::max(p.lt, (uint8_t)std::lround(g.leftTrigger.value * 255.0f));
+        p.rt = std::max(p.rt, (uint8_t)std::lround(g.rightTrigger.value * 255.0f));
+        // Each stick comes from the pad that pushes it furthest.
+        const auto stick = [](int16_t& x, int16_t& y, GCControllerDirectionPad* s) {
+            const int nx = axis(s.xAxis.value), ny = axis(s.yAxis.value);
+            if (std::hypot((double)nx, (double)ny) > std::hypot((double)x, (double)y)) x = (int16_t)nx, y = (int16_t)ny;
+        };
+        stick(p.lx, p.ly, g.leftThumbstick), stick(p.rx, p.ry, g.rightThumbstick);
     }
     std::lock_guard<std::mutex> l(g_pad_lock);
     g_pad = p, g_pad_found = found;
