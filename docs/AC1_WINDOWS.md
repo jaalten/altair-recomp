@@ -311,7 +311,20 @@ output unit at 48 kHz (converted by `platform/win32/resample.h`; most of the gam
 plays them silently.
 
 3D buffers are attenuated and panned from the listener (velocities and cones are not
-applied); EAX is reported absent.
+applied). EAX is reported absent unless `SCIMITAR_EAX=1` (the launcher's
+Environmental sound). Then the game sets one EAX 4 reverb for the place and
+cross-fades between places (its table: the 26 standard ones and its own), sends
+voices, steps and effects into it but not ambience and music, and can muffle
+each sound (obstruction and occlusion; both 0 in the runs so far). The village uses
+the weak "City" and "Plain", some 27 dB below the sounds sent into them;
+"Generic" indoors is 8 dB below. The reverb is our own (`platform/win32/eax.h`),
+to EAX's levels, delays and decay times. It was tuned against the measured
+behaviour of the EAX 2 and EAX 4 programs that ran on the Sound Blaster cards'
+own processor, and of OpenAL Soft: in the village's places its level is within
+about 1 dB of the EAX 2 program's (after a constant 10 dB in that program, taken
+to be its headroom) and 1 to 2 dB below OpenAL Soft's. Not reproduced: the exact pattern of the
+echoes, panning and modulation. It has not been compared with a recording of a
+real card.
 
 **Building and running**: AC1 is built with the other ports
 (`-DSCIMITAR_FULL_IMAGE=ON -DSCIMITAR_GAMES=ac1 -DAC1_EXE=/path/to/AssassinsCreed_Dx9.exe`)

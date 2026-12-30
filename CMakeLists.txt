@@ -149,6 +149,9 @@ endif()
 # The Windows ports' sample rate conversion (platform/win32/resample.h).
 add_executable(resample_test tests/audio/resample_test.cpp)
 add_test(NAME resample COMMAND resample_test)
+# Their EAX reverb and muffling (platform/win32/eax.h).
+add_executable(eax_test tests/audio/eax_test.cpp)
+add_test(NAME eax COMMAND eax_test)
 
 # The Metal backend's ARB -> MSL translator (plain C++, see docs/METAL.md).
 add_library(scimitar_arb_msl STATIC platform/src/arb_msl.cpp)

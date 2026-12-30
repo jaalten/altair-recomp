@@ -24,6 +24,7 @@ struct LauncherGame {
     let gameFiles: [String]
     // The settings the port supports (game::Info::launcher_settings); nil: all.
     // "windowed": Mode, as SCIMITAR_WINDOWED=1 for a window (the Mac ports);
+    // "eax": the Windows ports' reverb and muffling;
     // "full-screen": Mode, as SCIMITAR_FULL_SCREEN=1 for full screen (the
     // Windows ports, which start in a window); "aspect", "stats", "intro",
     // "languages", "prompts", "options"; "graphics": the F4 menu's switches;
@@ -114,6 +115,7 @@ final class LauncherSettings: ObservableObject {
     @Published var prompts: String
     @Published var stats: Bool
     @Published var skipIntro: Bool
+    @Published var eax: Bool
     @Published var options: String
     @Published var showAtStart: Bool
     @Published var graphics: [String: String]  // switch -> value ("" or absent: the game's setting)
@@ -133,6 +135,7 @@ final class LauncherSettings: ObservableObject {
         prompts = string("prompts")
         stats = bool("stats", false)
         skipIntro = bool("skipIntro", false)
+        eax = bool("eax", false)
         options = string("options")
         showAtStart = bool("showAtStart", true)
         graphics = Dictionary(uniqueKeysWithValues: graphicsSettings(game).map { ($0.env, string("graphics.\($0.env)")) })
@@ -149,6 +152,7 @@ final class LauncherSettings: ObservableObject {
         defaults.set(prompts, forKey: key("prompts"))
         defaults.set(stats, forKey: key("stats"))
         defaults.set(skipIntro, forKey: key("skipIntro"))
+        defaults.set(eax, forKey: key("eax"))
         defaults.set(options, forKey: key("options"))
         defaults.set(showAtStart, forKey: key("showAtStart"))
         for (env, value) in graphics { defaults.set(value, forKey: key("graphics.\(env)")) }
@@ -184,6 +188,8 @@ final class LauncherSettings: ObservableObject {
         }
         if game.supports("prompts") { set("SCIMITAR_BUTTON_PROMPTS", prompts.isEmpty ? nil : prompts) }
         if game.supports("stats") { set("SCIMITAR_STATS", stats ? "1" : nil) }
+        // Not "all settings" (nil): the Mac games have no EAX.
+        if game.settings?.contains("eax") == true { set("SCIMITAR_EAX", eax ? "1" : nil) }
         if game.supports("intro") { set("SCIMITAR_SKIP_INTRO", skipIntro ? "1" : nil) }
         if game.supports("options") {
             let trimmed = options.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -485,6 +491,7 @@ struct LauncherView: View {
             }
             if settings.game.supports("stats") { Toggle("Show frame rate and memory", isOn: $settings.stats) }
             if settings.game.supports("intro") { Toggle("Skip intro videos", isOn: $settings.skipIntro) }
+            if settings.game.settings?.contains("eax") == true { Toggle("Environmental sound (EAX reverb)", isOn: $settings.eax) }
         } header: {
             Text("Display")
         } footer: {

@@ -1,6 +1,11 @@
 // DirectSound 8 (dsound!DirectSoundCreate8) for the game's DARE sound engine:
-// secondary buffers in guest memory, mixed to a host output unit. EAX is absent (EAXDirectSoundCreate8 fails, IKsPropertySet is
-// not offered), so the engine uses plain DirectSound 3D.
+// secondary buffers in guest memory, mixed to a host output unit.
+//
+// EAX: absent by default, as on Windows without a sound card that has it
+// (EAXDirectSoundCreate8 fails, IKsPropertySet is not offered), so the engine
+// uses plain DirectSound 3D. SCIMITAR_EAX=1 offers EAX 4's primary effect slot
+// with a reverb, and the sources' level into it, occlusion and obstruction
+// (eax.h); what games do not use so far is refused.
 //
 // Status: buffers, cursors and a stereo mix (volume and pan); 3D buffers are
 // attenuated by distance (DirectSound's rolloff between the minimum and
@@ -16,12 +21,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <set>
 #include <thread>
 #include <mutex>
 #include <vector>
 
 #include "com.h"
+#include "eax.h"
 #include "resample.h"
 #include "win32.h"
 
@@ -39,6 +46,17 @@ using clock = std::chrono::steady_clock;
 // (SCIMITAR_MUTE, or no device) a timer does the same work silently, so the
 // game sees the same cursors either way.
 constexpr double kRate = 48000;
+
+bool eax_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SCIMITAR_EAX");
+        return v && *v && std::string(v) != "0";
+    }();
+    return on;
+}
+// The primary effect slot's settings and its reverb; g_mix_lock covers both.
+eax::ReverbProperties g_reverb;
+std::unique_ptr<eax::Reverb> g_reverb_unit;
 
 struct Buffer;
 std::mutex g_mix_lock;
@@ -75,6 +93,8 @@ struct Buffer : Native {
     uint32_t frequency = 0;
     bool is3d = false;  // DSBCAPS_CTRL3D
     Params3D p3d;
+    eax::SourceProperties source;  // EAX, and its filters: straight and into the reverb
+    eax::PathFilter direct, send;
     Buffer() {
         std::lock_guard<std::mutex> l(g_mix_lock);
         g_buffers.insert(this);
@@ -82,7 +102,7 @@ struct Buffer : Native {
     Buffer(const Buffer& o) : Native(o) {
         primary = o.primary, flags = o.flags, size = o.size, data = o.data, rate = o.rate;
         channels = o.channels, bits = o.bits, block = o.block, volume = o.volume, pan = o.pan, frequency = o.frequency;
-        is3d = o.is3d, p3d = o.p3d;
+        is3d = o.is3d, p3d = o.p3d, source = o.source;
         std::lock_guard<std::mutex> l(g_mix_lock);
         g_buffers.insert(this);
     }
@@ -125,6 +145,9 @@ void spatialize(const Buffer* b, float* gain, float* left, float* right) {
 void mix(float* out, uint32_t n) {
     std::lock_guard<std::mutex> l(g_mix_lock);
     if (out) std::memset(out, 0, sizeof(float) * 2 * n);
+    static std::vector<float> wet;  // what goes into the reverb
+    const bool eax = eax_on() && out;
+    if (eax) wet.assign(n, 0.0f);
     for (Buffer* b : g_buffers) {
         if (b->primary || !b->playing || !b->frames()) continue;
         const double step = (b->frequency ? b->frequency : b->rate) / kRate;
@@ -166,13 +189,22 @@ void mix(float* out, uint32_t n) {
             const Resampler& r = Resampler::get(step);
             const bool as_is = step == 1 && frac == 0;
             const float gl = gain * pl, gr = gain * pr;
+            const bool filtered = eax && b->is3d;
+            if (filtered) {
+                b->direct.set(eax::direct_path(b->source), g_reverb.hf_reference, (float)kRate, n);
+                b->send.set(eax::room_path(b->source), g_reverb.hf_reference, (float)kRate, n);
+            }
             for (uint32_t k = 0; k < n; k++) {
                 const double at = frac + k * step;
                 const uint32_t f = (uint32_t)at;
                 const float* x = &in[0][kHalf + f];
-                const float left = as_is ? *x : r.sample(x, at - f);
+                float left = as_is ? *x : r.sample(x, at - f);
                 const float* y = &in[sides - 1][kHalf + f];
-                const float right = sides == 1 ? left : as_is ? *y : r.sample(y, at - f);
+                float right = sides == 1 ? left : as_is ? *y : r.sample(y, at - f);
+                if (filtered) {
+                    wet[k] += b->send(0.5f * (left + right)) * gain;
+                    if (sides == 1) left = right = b->direct(left);  // the game's 3D sounds are mono
+                }
                 out[2 * k] += left * gl;
                 out[2 * k + 1] += right * gr;
             }
@@ -184,8 +216,9 @@ void mix(float* out, uint32_t n) {
             b->playing = false;
             b->pos = 0;
         }
-        if (!b->playing) std::memset(b->before, 0, sizeof b->before);
+        if (!b->playing) std::memset(b->before, 0, sizeof b->before), b->direct.reset(), b->send.reset();
     }
+    if (eax && g_reverb_unit) g_reverb_unit->process(wet.data(), out, n);
 }
 
 OSStatus render(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32 frames,
@@ -241,7 +274,12 @@ struct Object3D : Native {
     uint32_t buffer = 0;
 };
 
-uint32_t g_vt_ds = 0, g_vt_buffer = 0, g_vt_3d = 0, g_vt_listener = 0;
+// IKsPropertySet of a buffer: EAX's settings.
+struct PropertySet : Native {
+    uint32_t buffer = 0;
+};
+
+uint32_t g_vt_ds = 0, g_vt_buffer = 0, g_vt_3d = 0, g_vt_listener = 0, g_vt_properties = 0;
 
 Buffer* buf(Context& c) {
     Buffer* b = as<Buffer>(arg(c, 0));
@@ -313,6 +351,12 @@ void bf_QueryInterface(Context& c) {
         return ret(c, DS_OK, 3);
     }
     if (first == 0x6825a449u || first == 0x279afa85u) return QueryInterface(c);  // IDirectSoundBuffer(8)
+    if (first == 0x31efac30u && eax_on()) {  // IID_IKsPropertySet
+        auto* o = new PropertySet;
+        o->buffer = self;
+        wr(out, create(g_vt_properties, o));
+        return ret(c, DS_OK, 3);
+    }
     trace("DirectSound buffer QueryInterface(%08x): no", first);
     wr(out, 0);
     ret(c, E_NOINTERFACE, 3);
@@ -361,7 +405,8 @@ void bf_GetFrequency(Context& c) {
 void bf_GetStatus(Context& c) {
     Buffer* b = buf(c);
     std::lock_guard<std::mutex> l(g_mix_lock);
-    wr(arg(c, 1), (b->playing ? 1u : 0u) | (b->playing && b->looping ? 4u : 0u));
+    wr(arg(c, 1), (b->playing ? 1u : 0u) | (b->playing && b->looping ? 4u : 0u) |
+                      (eax_on() ? 8u : 0u));  // DSBSTATUS_LOCHARDWARE: only those have EAX settings
     ret(c, DS_OK, 2);
 }
 
@@ -548,6 +593,55 @@ void ls_SetPosition(Context& c) {
 }
 void ls_SetRolloffFactor(Context& c) { g_listener.rolloff = arg_f(c, 1), ret(c, DS_OK, 3); }
 void ls_SetVelocity(Context& c) { g_listener.velocity = arg_vec(c, 1), ret(c, DS_OK, 5); }
+// EAX 4's settings: (this, set, id, instance, instance size, data, size). The
+// sets are its primary effect slot (the reverb) and a buffer's source.
+constexpr uint32_t kEaxSlot0 = 0xc4d79f1eu, kEaxSource = 0x1b86b823u, E_PROP_ID_UNSUPPORTED = 0x80070490u;
+constexpr uint32_t kDeferred = 0x80000000u;  // in the id; settings apply at once
+
+bool eax_known(uint32_t set, uint32_t id) {
+    if (set == kEaxSlot0) return id <= 1;  // its reverb
+    return set == kEaxSource && (id <= 3 || id == 7 || id == 27);  // obstruction, occlusion; room; active slots
+}
+void ps_Get(Context& c) {
+    trace("EAX Get(%08x, %u): no", rd(arg(c, 1)), arg(c, 2));
+    ret(c, E_PROP_ID_UNSUPPORTED, 8);
+}
+void ps_Set(Context& c) {
+    const uint32_t set = rd(arg(c, 1)), id = arg(c, 2) & ~kDeferred, data = arg(c, 5), size = arg(c, 6);
+    std::lock_guard<std::mutex> l(g_mix_lock);
+    if (set == kEaxSlot0 && id == 1 && size >= sizeof g_reverb) {
+        std::memcpy(&g_reverb, gptr(data), sizeof g_reverb);
+        g_reverb.clamp();
+        if (!g_reverb_unit) g_reverb_unit = std::make_unique<eax::Reverb>((float)kRate);
+        g_reverb_unit->set(g_reverb);
+        return ret(c, DS_OK, 7);
+    }
+    PropertySet* o = as<PropertySet>(arg(c, 0));
+    Buffer* b = o ? as<Buffer>(o->buffer) : nullptr;
+    if (set == kEaxSource && b) {
+        eax::SourceProperties& s = b->source;
+        const auto level = [&](uint32_t a) { return std::clamp((int32_t)rd(a), -10000, 0); };
+        const auto ratio = [&](uint32_t a, float most) { return std::fmin(most, std::fmax(0.0f, rd_f(a))); };
+        if (id == 7 && size >= 4) return s.room = level(data), ret(c, DS_OK, 7);
+        if (id == 2 && size >= 8) return s.obstruction = level(data), s.obstruction_lf = ratio(data + 4, 1), ret(c, DS_OK, 7);
+        if (id == 3 && size >= 16) {
+            s.occlusion = level(data), s.occlusion_lf = ratio(data + 4, 1);
+            s.occlusion_room = ratio(data + 8, 10), s.occlusion_direct = ratio(data + 12, 10);
+            return ret(c, DS_OK, 7);
+        }
+        // The slots a source feeds: always the primary one (the game asks for no other).
+        if (id == 27) return ret(c, DS_OK, 7);
+    }
+    trace("EAX Set(%08x, %u, %u bytes): no", set, id, size);
+    ret(c, E_PROP_ID_UNSUPPORTED, 7);
+}
+void ps_QuerySupport(Context& c) {
+    const uint32_t set = rd(arg(c, 1)), id = arg(c, 2) & ~kDeferred;
+    if (!eax_known(set, id)) return ret(c, E_PROP_ID_UNSUPPORTED, 4);
+    if (arg(c, 3)) wr(arg(c, 3), 3);  // KSPROPERTY_SUPPORT_GET | SET: what a game wants to see
+    ret(c, DS_OK, 4);
+}
+
 void bf_GetObjectInPath(Context& c) {
     if (arg(c, 4)) wr(arg(c, 4), 0);
     ret(c, 0x88780163u, 5);  // DSERR_OBJECTNOTFOUND: no effects
@@ -569,6 +663,9 @@ void make_vtables() {
         {"SetCurrentPosition", bf_SetCurrentPosition}, {"SetFormat", bf_SetFormat}, {"SetVolume", bf_SetVolume},
         {"SetPan", bf_SetPan}, {"SetFrequency", bf_SetFrequency}, {"Stop", bf_Stop}, {"Unlock", bf_Unlock},
         {"Restore", bf_Restore}, {"SetFX", bf_SetFX}, {"AcquireResources", ok<4>}, {"GetObjectInPath", bf_GetObjectInPath}});
+    g_vt_properties = make_vtable("IKsPropertySet", {
+        {"QueryInterface", QueryInterface}, {"AddRef", AddRef}, {"Release", Release},
+        {"Get", ps_Get}, {"Set", ps_Set}, {"QuerySupport", ps_QuerySupport}});
     g_vt_3d = make_vtable("IDirectSound3DBuffer", {
         {"QueryInterface", QueryInterface}, {"AddRef", AddRef}, {"Release", Release},
         {"GetAllParameters", b3_GetAllParameters}, {"GetConeAngles", b3_GetConeAngles},
@@ -613,6 +710,12 @@ W32(dsound, DirectSoundEnumerateA) {
 }
 
 W32(eax, EAXDirectSoundCreate8) {
+    if (dsound::eax_on()) {
+        dsound::make_vtables();
+        trace("EAXDirectSoundCreate8");
+        wr(arg(c, 1), com::create(dsound::g_vt_ds, new dsound::Sound));
+        return ret(c, 0, 3);
+    }
     trace("EAXDirectSoundCreate8: no EAX");
     if (arg(c, 1)) wr(arg(c, 1), 0);
     ret(c, dsound::DSERR_NODRIVER, 3);

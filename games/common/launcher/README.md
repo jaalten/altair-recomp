@@ -44,7 +44,8 @@ the Mac ports' `games/common/main.cpp` calls too) before loading the game.
 its Choose… takes a folder (or the `.exe`, or a `.app`) for these ports.
 `game::Info::launcher_settings` lists the settings a port supports; the
 launcher shows and sets only those (null, for AC2 and Brotherhood: all). The
-Windows ports have `full-screen stats aniso`:
+Windows ports have `full-screen stats aniso`, and Assassin's Creed also `intro`
+and `eax`:
 
 - Mode: they start in a window; Full screen sets `SCIMITAR_FULL_SCREEN=1`,
   which puts the window in full screen when it first shows
@@ -54,7 +55,7 @@ Windows ports have `full-screen stats aniso`:
   layer's, `d3d9_metal.mm`), so the tab has that one setting.
 
 Not offered: the Screen shape (the picture keeps the game's own shape), Skip
-intro videos, the languages (Prince of Persia's `SCIMITAR_POP_TEXT` and
+intro videos (but in Assassin's Creed), the languages (Prince of Persia's `SCIMITAR_POP_TEXT` and
 `SCIMITAR_POP_VOICES` stay switches for now), the button prompts, the game
 options, the F4 graphics menu's switches, and the shader precompile: they use
 the Direct3D 9 backend, which compiles shaders as they come, not the Metal
@@ -107,6 +108,7 @@ environment before the game starts:
 | Screen shape: fill the screen or 16:9 (original); the videos are 16:9 with bars either way | `SCIMITAR_ASPECT=16:9` |
 | (always, Mac: Metal; OpenGL only when `SCIMITAR_RENDERER` is already set, for tests) | `SCIMITAR_RENDERER=metal` |
 | Show frame rate and memory | `SCIMITAR_STATS=1` |
+| Environmental sound (EAX reverb), Assassin's Creed: the reverb of the place and the muffling the game asks a sound card for (`platform/win32/eax.h`); off by default | `SCIMITAR_EAX=1` |
 | Skip intro videos (the Ubisoft logo and the disclaimer; `games/common/intro.cpp`, AC1: `games/ac1/main.cpp`) | `SCIMITAR_SKIP_INTRO=1` |
 | Text and subtitles (those the game has, where it lists them: Brotherhood's `localization.lang`, and Russian where its data has it) | `SCIMITAR_TEXT_LANGUAGE=<code>` |
 | Voices (those installed: `sounddata/Mac/sounds_<code>.pck`) | `SCIMITAR_VOICE_LANGUAGE=<code>` |
@@ -209,5 +211,5 @@ open --env SCIMITAR_MUTE=1 --env SCIMITAR_LAUNCHER_PLAY_AFTER=2 --stderr /tmp/ac
 `APP_TITLE` makes the app; the launcher takes the rest from the game's
 `game::Info`: its `launcher_settings` names the settings to offer
 (`Launcher.swift`, `LauncherGame.settings`: `windowed`, `full-screen`,
-`aspect`, `stats`, `intro`, `languages`, `prompts`, `options`, `graphics`,
+`aspect`, `stats`, `intro`, `eax`, `languages`, `prompts`, `options`, `graphics`,
 `aniso`, `metal`).
