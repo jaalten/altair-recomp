@@ -29,7 +29,12 @@ std::vector<FuncEntry>& registry() {
     return r;
 }
 std::once_flag g_sorted;
-std::vector<const FuncEntry*> g_lookup;  // address hash -> entry, built with the sort
+struct Slot {
+    uint32_t addr;
+    const FuncEntry* entry;  // null: free
+};
+std::vector<Slot> g_lookup;  // by address hash, built with the sort
+std::atomic<bool> g_ready{false};
 uint32_t g_lookup_bits = 0;
 inline uint32_t lookup_hash(uint32_t addr) { return (addr * 0x9E3779B1u) >> (32 - g_lookup_bits); }
 
@@ -52,8 +57,8 @@ const FuncEntry* find_function(uint32_t addr) {
             return nullptr;
         return &g_host[k];
     }
-    auto& r = registry();
-    std::call_once(g_sorted, [&] {
+    if (__builtin_expect(!g_ready.load(std::memory_order_acquire), 0)) std::call_once(g_sorted, [] {
+        auto& r = registry();
         std::sort(r.begin(), r.end(),
                   [](const FuncEntry& a, const FuncEntry& b) { return a.addr < b.addr; });
         // Every virtual and indirect call looks its target up here: an
@@ -61,17 +66,18 @@ const FuncEntry* find_function(uint32_t addr) {
         uint32_t bits = 10;
         while ((1u << bits) < 2 * r.size()) bits++;
         g_lookup_bits = bits;
-        g_lookup.assign(1u << bits, nullptr);
+        g_lookup.assign(1u << bits, Slot{0, nullptr});
         for (const FuncEntry& e : r) {
             uint32_t k = lookup_hash(e.addr);
-            while (g_lookup[k]) k = (k + 1) & ((1u << bits) - 1);
-            g_lookup[k] = &e;
+            while (g_lookup[k].entry) k = (k + 1) & ((1u << bits) - 1);
+            g_lookup[k] = {e.addr, &e};
         }
+        g_ready.store(true, std::memory_order_release);
     });
     const uint32_t mask = (1u << g_lookup_bits) - 1;
     for (uint32_t k = lookup_hash(addr);; k = (k + 1) & mask) {
-        const FuncEntry* e = g_lookup[k];
-        if (!e || e->addr == addr) return e;
+        const Slot& s = g_lookup[k];
+        if (s.addr == addr || !s.entry) return s.entry;
     }
 }
 

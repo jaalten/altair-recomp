@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include "scimitar/guest_layout.h"
+
 namespace scimitar {
 
 // The guest's address space, reserved as one host block. Guest address `a`
@@ -17,7 +19,7 @@ namespace scimitar {
 // without iOS's extended virtual addressing.
 class GuestMemory {
 public:
-    static bool compact();
+    static bool compact() { return guest_layout() != GuestLayout::Full; }
     static uint64_t size();  // bytes reserved: guest addresses below it are usable
 
     GuestMemory();

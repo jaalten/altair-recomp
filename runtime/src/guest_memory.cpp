@@ -33,7 +33,7 @@ uint64_t g_window = 512ull << 20;
 // Whole 4 MB, the steps the heap commits in.
 void set_guest_window_size(uint64_t bytes) { g_window = (bytes + 0x3fffff) & ~0x3fffffull; }
 
-GuestLayout guest_layout() {
+GuestLayout decide_guest_layout() {
     static const GuestLayout l = [] {
         if (const char* e = std::getenv("SCIMITAR_GUEST_WINDOW_MB")) {
             set_guest_window_size(std::strtoull(e, nullptr, 0) << 20);
@@ -49,10 +49,9 @@ GuestLayout guest_layout() {
         return GuestLayout::Full;
 #endif
     }();
+    g_guest_layout.store((int)l, std::memory_order_release);
     return l;
 }
-
-bool GuestMemory::compact() { return guest_layout() != GuestLayout::Full; }
 
 uint64_t GuestMemory::size() {
     switch (guest_layout()) {

@@ -9,12 +9,19 @@
 //   try it). The image and the imported data sit below 0x08000000 and the heap
 //   fills the rest. Guest addresses beyond the window are not mapped.
 // GuestMemory::size() is the reservation's size in each.
+#include <atomic>
 #include <cstdint>
 
 namespace scimitar {
 
 enum class GuestLayout { Full, Compact, Window };
-GuestLayout guest_layout();
+GuestLayout decide_guest_layout();  // from the environment, once
+inline std::atomic<int> g_guest_layout{-1};
+// Asked for every heap address checked, so inline.
+inline GuestLayout guest_layout() {
+    const int l = g_guest_layout.load(std::memory_order_acquire);
+    return __builtin_expect(l >= 0, 1) ? (GuestLayout)l : decide_guest_layout();
+}
 
 // The window's size (512 MB unless SCIMITAR_GUEST_WINDOW_MB says otherwise),
 // rounded up to whole 4 MB; set it before the first GuestMemory is made.
