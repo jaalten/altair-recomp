@@ -1,5 +1,15 @@
 # Working rules for this repository
 
+## This fork
+- A fork of scimitar-recomp for one game: *Assassin's Creed* (2007) on macOS. Keep the other
+  games' code as it is upstream, so that merging stays easy; do not develop it here.
+- `main` is what people install: one finished, tested improvement per commit, with a message
+  that says what a player or developer gets. Work happens on branches (`feature/...`,
+  `fix/...`) and is played by hand before it reaches `main`.
+- `./install.sh --test` for trying things: it never touches the installed game or its saves.
+- Private to one machine, never committed: `local.env`, full profiles (`*.profdata`), logs,
+  recordings, saves.
+
 ## Publishing
 - The repository is meant to be public. Push, add remotes or publish only when
   asked.

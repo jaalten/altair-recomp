@@ -38,7 +38,11 @@ stopped with "guest heap exhausted"):
 Played by hand at 5120x2880 for a few minutes too: 60 fps apart from single slow
 frames and the pauses of up to a second described above.
 
-**Not measured:** Damascus, Acre and Jerusalem, long sessions, other Macs.
+A longer session by hand at 5120x2880, an hour and 40 minutes up to the market of Damascus, showed no
+noticeable drop there and a rare short stutter. That was by eye and from the log of slow frames; the thread's
+time in Damascus has not been measured.
+
+**Not tried:** Acre and Jerusalem, other Macs.
 
 ## What was slow
 
