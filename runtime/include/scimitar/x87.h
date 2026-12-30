@@ -140,5 +140,176 @@ inline void set_mm(X87& s, int n, uint64_t v) {
 }
 inline void emms(X87& s) { s.valid = 0; }
 
+// ---- values in locals ----
+// Straight-line x87 code keeps the stack in local variables of type V (F80
+// without padding, so that it stays in two registers). The game computes in 53
+// bits rounding toward zero, which needs integers only: the extra bits are
+// dropped. Those cases are inline; anything else goes through the functions
+// above, which stay the reference (tests/x87/x87_fast_test.cpp).
+struct V {
+    uint64_t mant;
+    uint64_t se;  // bits 0-15
+};
+inline V to_v(F80 a) { return {a.mant, a.se}; }
+inline F80 of_v(V a) { return {a.mant, (uint16_t)a.se}; }
+constexpr V kIndefiniteV{0xc000000000000000ull, 0xffff};
+
+#define SCIMITAR_LIKELY(x) __builtin_expect(!!(x), 1)
+#define SCIMITAR_X87_SLOW __attribute__((noinline, cold))
+SCIMITAR_X87_SLOW V add_v_slow(const X87& s, V a, V b);
+SCIMITAR_X87_SLOW V sub_v_slow(const X87& s, V a, V b);
+SCIMITAR_X87_SLOW V mul_v_slow(const X87& s, V a, V b);
+SCIMITAR_X87_SLOW V div_v_slow(const X87& s, V a, V b);
+SCIMITAR_X87_SLOW V from_f32_v_slow(uint32_t bits);
+SCIMITAR_X87_SLOW V from_f64_v_slow(uint64_t bits);
+SCIMITAR_X87_SLOW uint32_t to_f32_v_slow(const X87& s, V a);
+SCIMITAR_X87_SLOW uint64_t to_f64_v_slow(const X87& s, V a);
+SCIMITAR_X87_SLOW int64_t to_int_v_slow(const X87& s, V a, int bits, bool truncate);
+SCIMITAR_X87_SLOW int compare_v_slow(V a, V b);
+
+// Rounding control toward zero; with 53-bit precision.
+inline bool chops(uint16_t cw) { return (cw & 0xc00) == 0xc00; }
+inline bool chops53(uint16_t cw) { return (cw & 0xf00) == 0xe00; }
+constexpr uint64_t kKeep53 = ~0x7ffull;
+// A nonzero number (not an infinity, NaN, denormal), or a zero.
+inline bool normal(V a) { return (int64_t)a.mant < 0 && (a.se & 0x7fff) - 1 < 0x7ffe; }
+inline bool is_zero(V a) { return (a.mant | (a.se & 0x7fff)) == 0; }
+
+inline V from_f32_v(uint32_t b) {
+    const uint32_t e = b >> 23 & 0xff;
+    if (SCIMITAR_LIKELY(e - 1 < 254))
+        return {(uint64_t)(b | 0x800000u) << 40, (b >> 16 & 0x8000u) | (e + (16383 - 127))};
+    if (SCIMITAR_LIKELY((b << 1) == 0)) return {0, b >> 16};
+    return from_f32_v_slow(b);
+}
+inline V from_f64_v(uint64_t b) {
+    const uint64_t e = b >> 52 & 0x7ff;
+    if (SCIMITAR_LIKELY(e - 1 < 2046))
+        return {(b | 1ull << 52) << 11, (b >> 48 & 0x8000u) | (e + (16383 - 1023))};
+    if (SCIMITAR_LIKELY((b << 1) == 0)) return {0, b >> 48};
+    return from_f64_v_slow(b);
+}
+inline V from_int_v(int64_t v) {
+    if (v == 0) return {0, 0};
+    const uint64_t m = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    const int z = __builtin_clzll(m);
+    return {m << z, (uint64_t)(v < 0 ? 0x8000 : 0) | (uint64_t)(16383 + 63 - z)};
+}
+inline uint32_t to_f32_v(const X87& s, V a) {
+    const uint64_t e = (a.se & 0x7fff) - (16383 - 127);
+    if (SCIMITAR_LIKELY(e - 1 < 254 && (int64_t)a.mant < 0 && (chops(s.cw) || !(a.mant << 24))))
+        return (uint32_t)((a.se & 0x8000) << 16 | e << 23 | (a.mant >> 40 & 0x7fffff));
+    if (SCIMITAR_LIKELY(is_zero(a))) return (uint32_t)a.se << 16;
+    return to_f32_v_slow(s, a);
+}
+inline uint64_t to_f64_v(const X87& s, V a) {
+    const uint64_t e = (a.se & 0x7fff) - (16383 - 1023);
+    if (SCIMITAR_LIKELY(e - 1 < 2046 && (int64_t)a.mant < 0 && (chops(s.cw) || !(a.mant << 53))))
+        return (a.se & 0x8000) << 48 | e << 52 | (a.mant >> 11 & 0xfffffffffffffull);
+    if (SCIMITAR_LIKELY(is_zero(a))) return a.se << 48;
+    return to_f64_v_slow(s, a);
+}
+inline int64_t to_int_v(const X87& s, V a, int bits, bool truncate) {
+    const uint64_t e = (a.se & 0x7fff) - 16383;  // |a| in [2^e, 2^(e+1))
+    if (SCIMITAR_LIKELY(e < (uint64_t)(bits - 1) && (int64_t)a.mant < 0 && (truncate || chops(s.cw)))) {
+        const int64_t m = (int64_t)(a.mant >> (63 - e));
+        return a.se & 0x8000 ? -m : m;
+    }
+    if (is_zero(a) || ((int64_t)e < 0 && (int64_t)a.mant < 0 && (truncate || chops(s.cw)))) return 0;
+    return to_int_v_slow(s, a, bits, truncate);
+}
+
+inline V mul_v(const X87& s, V a, V b) {
+    const uint64_t e = (a.se & 0x7fff) + (b.se & 0x7fff) - 16383, sign = (a.se ^ b.se) & 0x8000;
+    if (SCIMITAR_LIKELY(normal(a) && normal(b) && e - 1 < 0x7ffc && chops53(s.cw))) {
+        const uint64_t hi = (uint64_t)((unsigned __int128)a.mant * b.mant >> 64);
+        const uint64_t up = hi >> 63;  // product in [2, 4)
+        return {(hi << (up ^ 1)) & kKeep53, sign | (e + up)};
+    }
+    if ((is_zero(a) && (is_zero(b) || normal(b))) || (is_zero(b) && normal(a))) return {0, sign};
+    return mul_v_slow(s, a, b);
+}
+inline V add_v(const X87& s, V a, V b) {
+    uint64_t ea = a.se & 0x7fff, eb = b.se & 0x7fff;
+    if (SCIMITAR_LIKELY((int64_t)(a.mant & b.mant) < 0 && ea - 65 < 0x7ff0 - 65 && eb - 65 < 0x7ff0 - 65 &&
+                        !((a.mant | b.mant) & 0x7ff) && chops53(s.cw))) {
+        // x is the larger in magnitude (by exponent, then significand).
+        const bool swap = ea < eb || (ea == eb && a.mant < b.mant);
+        const uint64_t mx = swap ? b.mant : a.mant, my = swap ? a.mant : b.mant;
+        const uint64_t ex = swap ? eb : ea, ey = swap ? ea : eb;
+        const uint64_t sign = (swap ? b.se : a.se) & 0x8000;
+        const uint64_t d = ex - ey, sh = d < 63 ? d : 63;
+        const uint64_t y = my >> sh;
+        if (!((a.se ^ b.se) & 0x8000)) {
+            const uint64_t r = mx + y, carry = r < mx;
+            return {(carry ? r >> 1 | 1ull << 63 : r) & kKeep53, sign | (ex + carry)};
+        }
+        // Dropping bits of a difference: what was shifted out of y borrows one.
+        const uint64_t r = mx - y - (y << sh != my);
+        if (SCIMITAR_LIKELY(r)) {
+            const int z = __builtin_clzll(r);
+            return {(r << z) & kKeep53, sign | (ex - (uint64_t)z)};
+        }
+        return {0, 0};  // x - x is +0 but when rounding down
+    }
+    if (is_zero(a) && normal(b) && !(b.mant & 0x7ff) && chops53(s.cw)) return b;
+    if (is_zero(b) && normal(a) && !(a.mant & 0x7ff) && chops53(s.cw)) return a;
+    return add_v_slow(s, a, b);
+}
+inline V chs_v(V a) { return {a.mant, a.se ^ 0x8000}; }
+inline V abs_v(V a) { return {a.mant, a.se & 0x7fff}; }
+inline V sub_v(const X87& s, V a, V b) {
+    if (SCIMITAR_LIKELY((b.se & 0x7fff) != 0x7fff)) return add_v(s, a, chs_v(b));
+    return sub_v_slow(s, a, b);  // a NaN operand keeps its sign
+}
+inline V div_v(const X87& s, V a, V b) {
+    const uint64_t e = (a.se & 0x7fff) - (b.se & 0x7fff) + 16383, sign = (a.se ^ b.se) & 0x8000;
+    if (SCIMITAR_LIKELY(normal(a) && normal(b) &&
+                        e - 2 < 0x7ff0 && !((a.mant | b.mant) & 0x7ff) && chops53(s.cw))) {
+        // The host's quotient is within one unit of the truncated one.
+        const uint64_t ma = a.mant >> 11, mb = b.mant >> 11;  // [2^52, 2^53)
+        const uint64_t less = ma < mb;                         // quotient in [1/2, 1)
+        double x, y;
+        const uint64_t bx = (1023ull + less) << 52 | (ma & 0xfffffffffffffull), by = 1023ull << 52 | (mb & 0xfffffffffffffull);
+        __builtin_memcpy(&x, &bx, 8), __builtin_memcpy(&y, &by, 8);
+        const double q = x / y, rem = __builtin_fma(-q, y, x);
+        uint64_t bq;
+        __builtin_memcpy(&bq, &q, 8);
+        bq -= rem < 0;
+        // (q was at least 1: x / y rounds below 1 only when it is below.)
+        return {1ull << 63 | bq << 11, sign | (e - less + (bq >> 52) - 1023)};
+    }
+    if (is_zero(a) && normal(b)) return {0, sign};
+    return div_v_slow(s, a, b);
+}
+inline int compare_v(V a, V b) {
+    if (SCIMITAR_LIKELY((normal(a) || is_zero(a)) && (normal(b) || is_zero(b)))) {
+        if (!(a.mant | b.mant)) return 0;
+        const bool na = a.se & 0x8000, nb = b.se & 0x8000;
+        if (!a.mant) return nb ? 1 : -1;
+        if (!b.mant) return na ? -1 : 1;
+        if (na != nb) return na ? -1 : 1;
+        const uint64_t ea = a.se & 0x7fff, eb = b.se & 0x7fff;
+        const int m = ea != eb ? (ea < eb ? -1 : 1) : a.mant == b.mant ? 0 : a.mant < b.mant ? -1 : 1;
+        return na ? -m : m;
+    }
+    return compare_v_slow(a, b);
+}
+
+// The registers of a run (recomp/src/emit.cpp): physical register `p` (mod 8).
+inline V load(const X87& s, uint32_t p) {
+    p &= 7;
+    return s.valid >> p & 1 ? to_v(s.r[p]) : kIndefiniteV;
+}
+inline void store(X87& s, uint32_t p, V v) { s.r[p & 7] = of_v(v); }
+// The end of a run: the new TOP, and the registers it filled and emptied (bits
+// relative to `base`, TOP where it began).
+inline void finish(X87& s, uint32_t top, uint32_t base, uint32_t set, uint32_t clear) {
+    auto at = [&](uint32_t m) { return (m << (base & 7) | m << (base & 7) >> 8) & 0xff; };
+    s.valid = (uint8_t)((s.valid & ~at(clear)) | at(set));
+    s.top = top & 7;
+}
+inline uint16_t status_at(const X87& s, uint32_t top) { return (uint16_t)((s.sw & ~0x3800u) | (top & 7) << 11); }
+
 }  // namespace x87
 }  // namespace scimitar

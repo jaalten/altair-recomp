@@ -745,4 +745,16 @@ void restore(X87& s, const uint8_t* p) {
     }
 }
 
+// The V operations outside their inline fast paths.
+V add_v_slow(const X87& s, V a, V b) { return to_v(add(s, of_v(a), of_v(b))); }
+V sub_v_slow(const X87& s, V a, V b) { return to_v(sub(s, of_v(a), of_v(b))); }
+V mul_v_slow(const X87& s, V a, V b) { return to_v(mul(s, of_v(a), of_v(b))); }
+V div_v_slow(const X87& s, V a, V b) { return to_v(div(s, of_v(a), of_v(b))); }
+V from_f32_v_slow(uint32_t bits) { return to_v(from_f32(bits)); }
+V from_f64_v_slow(uint64_t bits) { return to_v(from_f64(bits)); }
+uint32_t to_f32_v_slow(const X87& s, V a) { return to_f32(s, of_v(a)); }
+uint64_t to_f64_v_slow(const X87& s, V a) { return to_f64(s, of_v(a)); }
+int64_t to_int_v_slow(const X87& s, V a, int bits, bool t) { return to_int(s, of_v(a), bits, t); }
+int compare_v_slow(V a, V b) { return compare(of_v(a), of_v(b)); }
+
 }  // namespace scimitar::x87

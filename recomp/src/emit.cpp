@@ -1049,6 +1049,253 @@ public:
         }
     }
 
+    // ---- x87 runs ----
+    // Between labels, jumps and calls the x87 stack lives in the locals x0-x7
+    // (x87::V), one per physical register relative to TOP where the run began
+    // (the local xt): what a register is at each instruction is known here, so
+    // the C++ compiler sees plain values. A run loads the registers it reads
+    // before writing them, and writes back what it changed when it ends.
+    struct Run {
+        enum Slot : uint8_t { Unknown, Clean, Dirty, Empty };
+        bool active = false, used = false;
+        int top = 0;  // relative to xt
+        Slot slot[8] = {};
+    } run_;
+    bool in_run() const { return run_.active; }
+    bool used_runs() const { return run_.used; }
+
+    void end_run() {
+        if (!run_.active) return;
+        unsigned set = 0, clear = 0;
+        for (int k = 0; k < 8; k++) {
+            if (run_.slot[k] == Run::Dirty) {
+                line(fmt("x87::store(c.fpu, xt + %d, x%d);", k, k));
+                set |= 1u << k;
+            } else if (run_.slot[k] == Run::Empty) {
+                clear |= 1u << k;
+            }
+        }
+        if (set || clear || (run_.top & 7)) line(fmt("x87::finish(c.fpu, xt + %d, xt, 0x%02x, 0x%02x);", run_.top & 7, set, clear));
+        run_ = Run{false, true, 0, {}};
+    }
+    // The local holding ST(i), loaded if this is its first use.
+    std::string run_get(int i) {
+        const int k = (run_.top + i) & 7;
+        if (run_.slot[k] == Run::Empty) return "x87::kIndefiniteV";
+        if (run_.slot[k] == Run::Unknown) {
+            line(fmt("x%d = x87::load(c.fpu, xt + %d);", k, k));
+            run_.slot[k] = Run::Clean;
+        }
+        return fmt("x%d", k);
+    }
+    void run_set(int i, const std::string& v) {
+        const int k = (run_.top + i) & 7;
+        line(fmt("x%d = %s;", k, v.c_str()));
+        run_.slot[k] = Run::Dirty;
+    }
+    void run_push(const std::string& v) {
+        run_.top--;
+        run_set(0, v);
+    }
+    void run_pop() {
+        run_.slot[run_.top & 7] = Run::Empty;
+        run_.top++;
+    }
+    std::string run_source(const ZydisDecodedOperand& op, bool integer) {
+        const std::string v = fp_source(op, integer);
+        if (op.size == 80) return "x87::to_v(" + v + ")";
+        return v.substr(0, v.find('(')) + "_v" + v.substr(v.find('('));
+    }
+    static bool run_supports(const Insn& i) {
+        switch (i.in.mnemonic) {
+        case ZYDIS_MNEMONIC_FWAIT: case ZYDIS_MNEMONIC_FNOP: case ZYDIS_MNEMONIC_FNCLEX:
+        case ZYDIS_MNEMONIC_FLD: case ZYDIS_MNEMONIC_FILD: case ZYDIS_MNEMONIC_FLDZ: case ZYDIS_MNEMONIC_FLD1:
+        case ZYDIS_MNEMONIC_FLDPI: case ZYDIS_MNEMONIC_FLDL2E: case ZYDIS_MNEMONIC_FLDL2T:
+        case ZYDIS_MNEMONIC_FLDLG2: case ZYDIS_MNEMONIC_FLDLN2:
+        case ZYDIS_MNEMONIC_FST: case ZYDIS_MNEMONIC_FSTP:
+        case ZYDIS_MNEMONIC_FIST: case ZYDIS_MNEMONIC_FISTP: case ZYDIS_MNEMONIC_FISTTP:
+        case ZYDIS_MNEMONIC_FXCH: case ZYDIS_MNEMONIC_FCHS: case ZYDIS_MNEMONIC_FABS: case ZYDIS_MNEMONIC_FSQRT:
+        case ZYDIS_MNEMONIC_FLDCW: case ZYDIS_MNEMONIC_FNSTCW: case ZYDIS_MNEMONIC_FNSTSW:
+        case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FCOMP: case ZYDIS_MNEMONIC_FCOMPP:
+        case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FUCOMPP:
+        case ZYDIS_MNEMONIC_FICOM: case ZYDIS_MNEMONIC_FICOMP: case ZYDIS_MNEMONIC_FTST:
+        case ZYDIS_MNEMONIC_FCOMI: case ZYDIS_MNEMONIC_FCOMIP: case ZYDIS_MNEMONIC_FUCOMI: case ZYDIS_MNEMONIC_FUCOMIP:
+        case ZYDIS_MNEMONIC_FADD: case ZYDIS_MNEMONIC_FADDP: case ZYDIS_MNEMONIC_FIADD:
+        case ZYDIS_MNEMONIC_FSUB: case ZYDIS_MNEMONIC_FSUBP: case ZYDIS_MNEMONIC_FISUB:
+        case ZYDIS_MNEMONIC_FSUBR: case ZYDIS_MNEMONIC_FSUBRP: case ZYDIS_MNEMONIC_FISUBR:
+        case ZYDIS_MNEMONIC_FMUL: case ZYDIS_MNEMONIC_FMULP: case ZYDIS_MNEMONIC_FIMUL:
+        case ZYDIS_MNEMONIC_FDIV: case ZYDIS_MNEMONIC_FDIVP: case ZYDIS_MNEMONIC_FIDIV:
+        case ZYDIS_MNEMONIC_FDIVR: case ZYDIS_MNEMONIC_FDIVRP: case ZYDIS_MNEMONIC_FIDIVR:
+            return true;
+        default:
+            return false;
+        }
+    }
+    // The instruction inside a run (starting one if needed).
+    void x87_in_run(const Insn& i) {
+        if (!run_.active) {
+            run_ = Run{true, true, 0, {}};
+            line("xt = c.fpu.top;");
+        }
+        const auto m = i.in.mnemonic;
+        const auto* o = i.ops;
+        const unsigned n = i.in.operand_count_visible;
+        const bool mem = n >= 1 && o[0].type == ZYDIS_OPERAND_TYPE_MEMORY;
+        auto constant = [&](const char* k) { run_push(fmt("x87::to_v(x87::%s)", k)); };
+        // The operand other than ST0, for the comparisons.
+        auto other = [&] {
+            for (unsigned q = 0; q < n; q++)
+                if (o[q].type == ZYDIS_OPERAND_TYPE_REGISTER && sti(o[q]) != 0) return sti(o[q]);
+            return 1;
+        };
+        switch (m) {
+        case ZYDIS_MNEMONIC_FWAIT: case ZYDIS_MNEMONIC_FNOP: case ZYDIS_MNEMONIC_FNCLEX: return;
+        case ZYDIS_MNEMONIC_FLD:
+            if (mem) run_push(run_source(o[0], false));
+            else run_push(run_get(sti(o[0])));
+            return;
+        case ZYDIS_MNEMONIC_FILD: run_push(run_source(o[0], true)); return;
+        case ZYDIS_MNEMONIC_FLDZ: constant("kZero"); return;
+        case ZYDIS_MNEMONIC_FLD1: constant("kOne"); return;
+        case ZYDIS_MNEMONIC_FLDPI: constant("kPi"); return;
+        case ZYDIS_MNEMONIC_FLDL2E: constant("kL2e"); return;
+        case ZYDIS_MNEMONIC_FLDL2T: constant("kL2t"); return;
+        case ZYDIS_MNEMONIC_FLDLG2: constant("kLg2"); return;
+        case ZYDIS_MNEMONIC_FLDLN2: constant("kLn2"); return;
+        case ZYDIS_MNEMONIC_FST:
+        case ZYDIS_MNEMONIC_FSTP:
+            if (mem) {
+                const std::string v = run_get(0), a = ea(o[0]);
+                if (o[0].size == 80) line(fmt("wr80(M, %s, x87::of_v(%s));", a.c_str(), v.c_str()));
+                else if (o[0].size == 32 || o[0].size == 64)
+                    line(fmt("wr%u(M, %s, x87::to_f%u_v(c.fpu, %s));", o[0].size, a.c_str(), o[0].size, v.c_str()));
+                else die("unsupported fst size %u at %08x", o[0].size, i.addr);
+            } else if (sti(o[0]) != 0) {
+                const std::string v = run_get(0);
+                run_set(sti(o[0]), v);
+            } else {
+                run_set(0, run_get(0));  // an empty ST0 becomes the indefinite, as x87::set leaves it
+            }
+            if (m == ZYDIS_MNEMONIC_FSTP) run_pop();
+            return;
+        case ZYDIS_MNEMONIC_FIST:
+        case ZYDIS_MNEMONIC_FISTP:
+        case ZYDIS_MNEMONIC_FISTTP: {
+            const unsigned w = o[0].size;
+            if (w != 16 && w != 32 && w != 64) die("unsupported fist size %u at %08x", w, i.addr);
+            const std::string v = run_get(0);
+            line(fmt("int64_t v = x87::to_int_v(c.fpu, %s, %u, %s);", v.c_str(), w, m == ZYDIS_MNEMONIC_FISTTP ? "true" : "false"));
+            line(fmt("wr%u(M, %s, (uint%u_t)v);", w, ea(o[0]).c_str(), w));
+            if (m != ZYDIS_MNEMONIC_FIST) run_pop();
+            return;
+        }
+        case ZYDIS_MNEMONIC_FXCH: {
+            const int k = n ? sti(o[0]) : 1;
+            const std::string a = run_get(0), b = run_get(k);
+            line(fmt("x87::V a = %s, b = %s;", a.c_str(), b.c_str()));
+            run_set(0, "b"), run_set(k, "a");
+            return;
+        }
+        case ZYDIS_MNEMONIC_FCHS: run_set(0, "x87::chs_v(" + run_get(0) + ")"); return;
+        case ZYDIS_MNEMONIC_FABS: run_set(0, "x87::abs_v(" + run_get(0) + ")"); return;
+        case ZYDIS_MNEMONIC_FSQRT: run_set(0, "x87::to_v(x87::sqrt(c.fpu, x87::of_v(" + run_get(0) + ")))"); return;
+        case ZYDIS_MNEMONIC_FLDCW: line(fmt("c.fpu.cw = rd16(M, %s);", ea(o[0]).c_str())); return;
+        case ZYDIS_MNEMONIC_FNSTCW: line(fmt("wr16(M, %s, c.fpu.cw);", ea(o[0]).c_str())); return;
+        case ZYDIS_MNEMONIC_FNSTSW: {
+            const std::string v = fmt("x87::status_at(c.fpu, xt + %d)", run_.top & 7);
+            if (mem) line(fmt("wr16(M, %s, %s);", ea(o[0]).c_str(), v.c_str()));
+            else line(fmt("c.eax = (c.eax & ~0xffffu) | %s;", v.c_str()));
+            return;
+        }
+        case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FCOMP: case ZYDIS_MNEMONIC_FCOMPP:
+        case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FUCOMPP:
+        case ZYDIS_MNEMONIC_FICOM: case ZYDIS_MNEMONIC_FICOMP: case ZYDIS_MNEMONIC_FTST: {
+            const std::string a = run_get(0);
+            const std::string b = m == ZYDIS_MNEMONIC_FTST ? "x87::to_v(x87::kZero)"
+                                  : mem ? run_source(o[0], m == ZYDIS_MNEMONIC_FICOM || m == ZYDIS_MNEMONIC_FICOMP)
+                                        : run_get(other());
+            line(fmt("x87::set_compare(c.fpu, x87::compare_v(%s, %s));", a.c_str(), b.c_str()));
+            const int pops = m == ZYDIS_MNEMONIC_FCOMPP || m == ZYDIS_MNEMONIC_FUCOMPP ? 2
+                             : m == ZYDIS_MNEMONIC_FCOMP || m == ZYDIS_MNEMONIC_FUCOMP || m == ZYDIS_MNEMONIC_FICOMP ? 1 : 0;
+            for (int k = 0; k < pops; k++) run_pop();
+            return;
+        }
+        case ZYDIS_MNEMONIC_FCOMI: case ZYDIS_MNEMONIC_FCOMIP:
+        case ZYDIS_MNEMONIC_FUCOMI: case ZYDIS_MNEMONIC_FUCOMIP:
+            if (want_ & ALL) {
+                const std::string a = run_get(0), b = run_get(other());
+                line(fmt("const int r = x87::compare_v(%s, %s);", a.c_str(), b.c_str()));
+                if (want_ & ZF) line("zf = r == 0 || r == 2;");
+                if (want_ & PF) line("pf = r == 2;");
+                if (want_ & CF) line("cf = r == -1 || r == 2;");
+                if (want_ & OF) line("of = false;");
+                if (want_ & SF) line("sf = false;");
+            }
+            if (m == ZYDIS_MNEMONIC_FCOMIP || m == ZYDIS_MNEMONIC_FUCOMIP) run_pop();
+            return;
+        default:
+            break;
+        }
+        const char* op = nullptr;
+        bool reverse = false, popping = false, integer = false;
+        switch (m) {
+        case ZYDIS_MNEMONIC_FADDP: popping = true; [[fallthrough]];
+        case ZYDIS_MNEMONIC_FADD: op = "add"; break;
+        case ZYDIS_MNEMONIC_FIADD: op = "add"; integer = true; break;
+        case ZYDIS_MNEMONIC_FSUBP: popping = true; [[fallthrough]];
+        case ZYDIS_MNEMONIC_FSUB: op = "sub"; break;
+        case ZYDIS_MNEMONIC_FISUB: op = "sub"; integer = true; break;
+        case ZYDIS_MNEMONIC_FSUBRP: popping = true; [[fallthrough]];
+        case ZYDIS_MNEMONIC_FSUBR: op = "sub"; reverse = true; break;
+        case ZYDIS_MNEMONIC_FISUBR: op = "sub"; reverse = true; integer = true; break;
+        case ZYDIS_MNEMONIC_FMULP: popping = true; [[fallthrough]];
+        case ZYDIS_MNEMONIC_FMUL: op = "mul"; break;
+        case ZYDIS_MNEMONIC_FIMUL: op = "mul"; integer = true; break;
+        case ZYDIS_MNEMONIC_FDIVP: popping = true; [[fallthrough]];
+        case ZYDIS_MNEMONIC_FDIV: op = "div"; break;
+        case ZYDIS_MNEMONIC_FIDIV: op = "div"; integer = true; break;
+        case ZYDIS_MNEMONIC_FDIVRP: popping = true; [[fallthrough]];
+        case ZYDIS_MNEMONIC_FDIVR: op = "div"; reverse = true; break;
+        case ZYDIS_MNEMONIC_FIDIVR: op = "div"; reverse = true; integer = true; break;
+        default: die("unsupported x87 instruction at %08x: %s", i.addr, i.text.c_str());
+        }
+        int dst = 0;
+        std::string a, b;
+        if (mem) {
+            a = run_get(0), b = run_source(o[0], integer);
+        } else {
+            int src = 0;
+            if (n >= 2) dst = sti(o[0]), src = sti(o[1]);
+            else if (popping) dst = 1;
+            else die("unsupported x87 form at %08x: %s", i.addr, i.text.c_str());
+            a = run_get(dst), b = run_get(src);
+        }
+        if (reverse) std::swap(a, b);
+        run_set(dst, fmt("x87::%s_v(c.fpu, %s, %s)", op, a.c_str(), b.c_str()));
+        if (popping) run_pop();
+    }
+    // One instruction of a function, inside a run where possible.
+    void insn_in_function(const Insn& i) {
+        if (is_x87(i.in.mnemonic) && run_supports(i)) {
+            want_ = (i.def | i.may_def) & i.live_out;
+            return x87_in_run(i);
+        }
+        if (run_.active) {
+            // Anything that leaves the straight line or uses the Context's FPU ends the run.
+            std::string code;
+            std::string* const out = out_;
+            out_ = &code;
+            insn(i);
+            out_ = out;
+            if (i.xfer != Xfer::None || !i.falls_through || code.find("c.fpu") != std::string::npos ||
+                code.find("(c)") != std::string::npos || is_jcc(i.in.mnemonic) || is_loop(i.in.mnemonic))
+                end_run();
+            *out_ += code;
+            return;
+        }
+        insn(i);
+    }
+
     void insn(const Insn& i) {
         want_ = (i.def | i.may_def) & i.live_out;
         if (is_x87(i.in.mnemonic)) return x87(i);
@@ -2456,11 +2703,15 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
         body += fmt("    goto L_%08x;\n", fn.start);
     }
     for (auto& [a, i] : fn.insns) {
-        if (jumped_to.count(a)) body += fmt("L_%08x:\n", a);
+        if (jumped_to.count(a)) {
+            em.end_run();
+            body += fmt("L_%08x:\n", a);
+        }
         body += fmt("    // %08x: %s\n    {\n", a, i.text.c_str());
         if (passes_in(i) || (returns_flags && i.in.mnemonic == ZYDIS_MNEMONIC_RET)) em.store_flags();
-        em.insn(i);
+        em.insn_in_function(i);
         if (reads_out(i)) em.load_flags();
+        if (!i.falls_through || !fn.insns.count(a + i.in.length)) em.end_run();
         if (i.falls_through && fn.falls_into.count(a + i.in.length)) {
             // PE: the code runs on into the next function, as if tail-calling it.
             if (em.reads_flags(a + i.in.length)) em.store_flags();
@@ -2496,6 +2747,8 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
                "    cf = c.eflags & 1; pf = c.eflags >> 2 & 1; zf = c.eflags >> 6 & 1; sf = c.eflags >> 7 & 1; "
                "of = c.eflags >> 11 & 1;\n";
     else if (live_at_entry) out += "    // NOTE: flags read before being set; they start as false.\n";
+    if (em.used_runs())
+        out += "    [[maybe_unused]] x87::V x0, x1, x2, x3, x4, x5, x6, x7;\n    [[maybe_unused]] uint32_t xt;\n";
     out += regs;
     out += body;
     out += "}\n";
