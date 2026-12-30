@@ -94,6 +94,7 @@ static int image_mode(const std::string& path, std::vector<std::string> roots,
     };
     std::set<uint32_t> overridden;
     for (const auto& s : overrides) overridden.insert(resolve(s));
+    image.keep_starts(overridden);  // hand-written code must be reached
 
     std::map<uint32_t, std::string> bodies;
     std::set<std::string> imports;

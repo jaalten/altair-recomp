@@ -50,6 +50,7 @@ struct DecodedFunction {
     std::set<uint32_t> labels;  // entry and internal branch targets
     std::set<uint32_t> refs;    // absolute addresses in immediates and displacements
     std::set<uint32_t> falls_into;  // PE: other functions' starts the code runs into
+    std::set<uint32_t> through;     // PE: uncertain starts inside the code (Image::soft_start)
     std::vector<std::string> errors;
 };
 
@@ -60,9 +61,9 @@ struct DecodedFunction {
 // [lo, end) stay inside. For PE images (no symbols, so no extents), a function
 // is the code reachable from its entry within its section without passing
 // another function's start: a branch to one is a tail call, falling into one
-// ends the decoding.
+// ends the decoding. With `whole`, uncertain starts (Image::soft_start) do not.
 DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t end,
-                                const Image* image, uint32_t lo = 0);
+                                const Image* image, uint32_t lo = 0, bool whole = true);
 // decode_function for a function of `image`, over the range its format gives.
 struct Function;
 DecodedFunction decode_image_function(const Image& image, const Function& f);

@@ -336,8 +336,12 @@ void flag_effects(Insn& i) {
 
 class Emitter {
 public:
-    Emitter(std::string* out, const Image* image, EmitResult* res, const DecodedFunction* fn)
-        : out_(out), image_(image), res_(res), fn_(fn) {}
+    Emitter(std::string* out, const Image* image, EmitResult* res, const DecodedFunction* fn,
+            const FlagAbi* abi)
+        : out_(out), image_(image), res_(res), fn_(fn), abi_(abi) {}
+
+    // Whether function `t` reads the flags of the code that hands over to it.
+    bool reads_flags(uint32_t t) const { return !abi_ || abi_->in.count(t); }
 
     void line(const std::string& s) { *out_ += "        " + s + "\n"; }
 
@@ -1080,7 +1084,7 @@ public:
             return;
         case Xfer::TailCall:
         case Xfer::TailImport:
-            if (i.xfer == Xfer::TailCall) store_flags();
+            if (i.xfer == Xfer::TailCall && reads_flags(i.target)) store_flags();
             line(callee(i.target, i.xfer == Xfer::TailImport));
             line("return;");
             return;
@@ -1095,7 +1099,7 @@ public:
                 } else if (image_ && image_->is_pe() && image_->function_at(t)) {
                     // PE: an entry at another function's start runs it.
                     line(fmt("case 0x%08xu:", t));
-                    store_flags();
+                    if (reads_flags(t)) store_flags();
                     line(callee(t, false));
                     line("return;");
                 }
@@ -1621,7 +1625,7 @@ public:
             if (i.xfer == Xfer::CondTailCall) {
                 const std::string e = cond.expr[0] == '(' ? cond.expr : fmt("(%s)", cond.expr);
                 line(fmt("if %s {", e.c_str()));
-                store_flags();
+                if (reads_flags(i.target)) store_flags();
                 line(callee(i.target, false));
                 line("return;");
                 line("}");
@@ -1642,6 +1646,7 @@ private:
     EmitResult* res_;
     uint8_t want_ = 0;  // flags the current instruction must produce
     const DecodedFunction* fn_;
+    const FlagAbi* abi_;
 };
 
 bool is_call(Xfer x) {
@@ -1808,6 +1813,20 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
     auto reads_out = [&](const Insn& i) {
         return pe && abi && i.xfer == Xfer::Call && i.live_out && abi->out.count(i.target);
     };
+    // The flags read by the functions this instruction hands over to for good.
+    auto em_flags_to = [&](const Insn& i) -> uint8_t {
+        if (!abi) return ALL;
+        uint8_t f = 0;
+        auto add = [&](uint32_t t) {
+            auto it = abi->in.find(t);
+            if (it != abi->in.end()) f |= it->second;
+        };
+        if (i.xfer == Xfer::TailCall || i.xfer == Xfer::CondTailCall) add(i.target);
+        if (i.falls_through && fn.falls_into.count(i.addr + i.in.length)) add(i.addr + i.in.length);
+        for (uint32_t t : i.cases)
+            if (!fn.insns.count(t)) add(t);
+        return f;
+    };
     for (auto& [a, i] : fn.insns) {
         flag_effects(i);
         if (passes_in(i)) i.use = ALL;
@@ -1828,9 +1847,7 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
             uint8_t live = 0;
             if (i.falls_through) live |= live_in(i.addr + i.in.length);
             // PE: flags go along to other functions this code transfers to.
-            if (pe && ((i.falls_through && fn.falls_into.count(i.addr + i.in.length)) || i.xfer == Xfer::TailCall ||
-                       i.xfer == Xfer::CondTailCall || i.xfer == Xfer::JumpTable))
-                live |= ALL;
+            if (pe) live |= em_flags_to(i);
             if (i.xfer == Xfer::Jump || i.xfer == Xfer::CondJump) live |= live_in(i.target);
             for (uint32_t t : i.cases) live |= live_in(t);
             if (returns_flags && i.in.mnemonic == ZYDIS_MNEMONIC_RET) live |= ALL;
@@ -1845,7 +1862,7 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
 
     EmitResult res;
     std::string body;
-    Emitter em(&body, image, &res, &fn);
+    Emitter em(&body, image, &res, &fn, pe ? abi : nullptr);
     std::set<uint32_t> jumped_to;
     for (auto& [a, i] : fn.insns)
         if (i.xfer == Xfer::Jump || i.xfer == Xfer::CondJump) jumped_to.insert(i.target);
@@ -1864,7 +1881,7 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
         if (reads_out(i)) em.load_flags();
         if (i.falls_through && fn.falls_into.count(a + i.in.length)) {
             // PE: the code runs on into the next function, as if tail-calling it.
-            em.store_flags();
+            if (em.reads_flags(a + i.in.length)) em.store_flags();
             em.line(func_symbol(a + i.in.length) + "(c);");
             em.line("return;");
             res.callees.insert(a + i.in.length);

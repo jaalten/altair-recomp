@@ -300,6 +300,16 @@ void Image::set_function_starts(const std::map<uint32_t, std::string>& starts) {
     for (const Export& e : exports_) defined_.emplace(e.name, e.addr);
 }
 
+bool Image::same_function(uint32_t a, uint32_t b) const {
+    if (a > b) std::swap(a, b);
+    if (b - a > 0x8000) return false;
+    auto it = std::upper_bound(functions_.begin(), functions_.end(), a,
+                               [](uint32_t x, const Function& f) { return x < f.addr; });
+    for (; it != functions_.end() && it->addr <= b; ++it)
+        if (!soft_.count(it->addr)) return false;
+    return true;
+}
+
 uint32_t Image::symbol(const std::string& name) const {
     auto it = defined_.find(name);
     return it == defined_.end() ? 0 : it->second;

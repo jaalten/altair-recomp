@@ -567,13 +567,16 @@ DecodedFunction decode_image_function(const Image& image, const Function& f) {
         const uint32_t lo = s ? s->addr : f.addr, hi = s ? s->addr + s->size : f.end;
         const uint8_t* code = image.at(lo, hi - lo);
         if (!code) code = image.at(f.addr, 1);
-        return decode_function(code ? code + (f.addr - lo) : nullptr, f.addr, hi, &image, lo);
+        const uint8_t* at = code ? code + (f.addr - lo) : nullptr;
+        DecodedFunction fn = decode_function(at, f.addr, hi, &image, lo, !image.inner_start(f.addr));
+        // Garbage starts may run into real code askew: those stop at every start.
+        return fn.errors.empty() ? fn : decode_function(at, f.addr, hi, &image, lo, false);
     }
     return decode_function(image.at(f.addr, f.end - f.addr), f.addr, f.end, &image);
 }
 
 DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t end,
-                                const Image* image, uint32_t lo) {
+                                const Image* image, uint32_t lo, bool whole) {
     DecodedFunction fn;
     if (!lo || lo > start) lo = start;
     fn.start = start;
@@ -583,6 +586,12 @@ DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t en
     const bool pe = image && image->is_pe();
     // PE: another function's start ends this one (a branch there is a tail call).
     auto other_function = [&](uint32_t a) { return pe && a != start && image->function_at(a); };
+    // Unless it is an uncertain start this code reaches the way only a function's
+    // own code does.
+    auto runs_through = [&](uint32_t a, bool jump) {
+        return whole && pe && image->soft_start(a) && (!jump || image->same_function(start, a));
+    };
+    std::set<uint32_t> own;  // such starts this code branches to
     // PE: `call/jmp [slot]` through the import address table.
     auto iat_slot = [&](const Insn& i) -> uint32_t {
         if (!image || i.in.operand_count_visible < 1) return 0;
@@ -607,7 +616,7 @@ DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t en
             work.pop_back();
             bool after_call = false;
             while (!fn.insns.count(a)) {
-                if (other_function(a)) {
+                if (other_function(a) && !own.count(a) && !(runs_through(a, false) && (!after_call || a % 16))) {
                     fn.falls_into.insert(a);
                     break;
                 }
@@ -640,7 +649,8 @@ DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t en
                     ZydisCalcAbsoluteAddress(&i.in, &i.ops[0], a, &abs);
                     t = static_cast<uint32_t>(abs);
                 }
-                const bool inside = t >= lo && t < end && !other_function(t);
+                const bool inside = t >= lo && t < end &&
+                                    (!other_function(t) || (m != ZYDIS_MNEMONIC_CALL && runs_through(t, m == ZYDIS_MNEMONIC_JMP)));
                 const uint32_t slot = (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_JMP) ? iat_slot(i) : 0;
                 const bool is_stub = image && image->stubs().count(t);
                 const bool is_func = image && image->function_at(t);
@@ -687,6 +697,7 @@ DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t en
                         i.xfer = Xfer::JumpIndirect;
                     } else if (inside) {
                         i.xfer = cond ? Xfer::CondJump : Xfer::Jump;
+                        if (other_function(t)) own.insert(t);
                         fn.labels.insert(t);
                         work.push_back(t);
                     } else if (!cond && is_stub) {
@@ -732,6 +743,7 @@ DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t en
                     i.xfer = Xfer::JumpTable;
                     i.cases = cases;
                     for (uint32_t t : cases) {
+                        if (other_function(t) && runs_through(t, true)) own.insert(t);
                         fn.labels.insert(t);
                         work.push_back(t);
                     }
@@ -744,6 +756,7 @@ DecodedFunction decode_function(const uint8_t* code, uint32_t start, uint32_t en
     }
     uint32_t prev_end = 0;
     for (auto& [a, i] : fn.insns) {
+        if (other_function(a)) fn.through.insert(a);
         if (a < prev_end) fn.errors.push_back(fmt_err("overlapping instructions at %08x", a));
         prev_end = a + i.in.length;
     }
@@ -1015,6 +1028,13 @@ size_t discover_pe_functions(Image& image) {
         }
     }
     image.set_function_starts(starts);
+    image.set_soft_starts(weak);
+    std::set<uint32_t> inner;
+    for (const Function& f : image.functions()) {
+        const DecodedFunction fn = decode_image_function(image, f);
+        inner.insert(fn.through.begin(), fn.through.end());
+    }
+    image.set_inner_starts(std::move(inner));
     return starts.size();
 }
 

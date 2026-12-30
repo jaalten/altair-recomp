@@ -3,6 +3,7 @@
 // and PE32 (the Windows releases, recomp/src/pe.cpp).
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,19 @@ public:
     // vtables). Each extends to the end of its section; decoding follows
     // control flow and stops at other functions' starts.
     void set_function_starts(const std::map<uint32_t, std::string>& starts);
+    // Starts known only from words in data that look like code addresses. Many
+    // are chance hits inside a function, often on a loop's head: code that runs
+    // into one, or branches to one near it, decodes through it instead of
+    // handing over to it (the start still gets a function of its own).
+    void set_soft_starts(std::set<uint32_t> soft) { soft_ = std::move(soft); }
+    void keep_starts(const std::set<uint32_t>& sure) { for (uint32_t a : sure) soft_.erase(a); }
+    bool soft_start(uint32_t addr) const { return soft_.count(addr) != 0; }
+    // Soft starts that lie inside another function: their own functions, which
+    // hardly ever run, stop at every start, so that the code is not repeated.
+    void set_inner_starts(std::set<uint32_t> inner) { inner_ = std::move(inner); }
+    bool inner_start(uint32_t addr) const { return inner_.count(addr) != 0; }
+    // No certain function start lies in (a, b] (either order).
+    bool same_function(uint32_t a, uint32_t b) const;
 
     const std::vector<uint8_t>& data() const { return data_; }
     const std::vector<Segment>& segments() const { return segments_; }
@@ -119,6 +133,7 @@ private:
     std::vector<Section> sections_;
     const Section* text_ = nullptr;
     std::vector<Function> functions_;
+    std::set<uint32_t> soft_, inner_;
     std::map<std::string, uint32_t> defined_;
     std::map<uint32_t, std::string> data_symbols_;  // non-__text symbols by address
     std::map<uint32_t, Import> stubs_, slots_;

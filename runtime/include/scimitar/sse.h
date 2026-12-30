@@ -85,15 +85,20 @@ inline float rsqrt(float a) { return fix1(a, 1.0f / sqrt(a)); }
 // the result is NaN are the lanes redone one by one with the x86 NaN rules
 // (rare, so the check is a single vector compare). min/max are a compare and
 // select, which is exactly x86's rule.
+#if defined(__aarch64__)
+#define SCIMITAR_SSE_RARE __attribute__((noinline, cold)) inline
+#else
+#define SCIMITAR_SSE_RARE inline
+#endif
 #define SCIMITAR_SSE_SCALAR(NAME, FN)                                                      \
     inline X NAME##ss(X d, const X& s) { set(d, 0, FN(f32(d, 0), f32(s, 0))); return d; } \
     inline X NAME##sd(X d, const X& s) { set(d, 0, FN(f64(d, 0), f64(s, 0))); return d; }
 #define SCIMITAR_SSE_PACKED_LANES(NAME, FN)                                                \
-    inline X NAME##ps_lanes(X d, const X& s) {                                            \
+    SCIMITAR_SSE_RARE X NAME##ps_lanes(X d, X s) {                                            \
         for (int i = 0; i < 4; i++) set(d, i, FN(f32(d, i), f32(s, i)));                   \
         return d;                                                                          \
     }                                                                                      \
-    inline X NAME##pd_lanes(X d, const X& s) {                                            \
+    SCIMITAR_SSE_RARE X NAME##pd_lanes(X d, X s) {                                            \
         for (int i = 0; i < 2; i++) set(d, i, FN(f64(d, i), f64(s, i)));                   \
         return d;                                                                          \
     }
@@ -117,6 +122,12 @@ inline float32x4_t vf(const X& x) { float32x4_t v; std::memcpy(&v, x.b, 16); ret
 inline float64x2_t vd(const X& x) { float64x2_t v; std::memcpy(&v, x.b, 16); return v; }
 inline X xv(float32x4_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
 inline X xv(float64x2_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
+inline uint8x16_t vb(const X& x) { uint8x16_t v; std::memcpy(&v, x.b, 16); return v; }
+inline uint32x4_t vu(const X& x) { uint32x4_t v; std::memcpy(&v, x.b, 16); return v; }
+inline uint64x2_t vq(const X& x) { uint64x2_t v; std::memcpy(&v, x.b, 16); return v; }
+inline X xv(uint8x16_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
+inline X xv(uint32x4_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
+inline X xv(uint64x2_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
 inline bool any_nan(float32x4_t r) { return vminvq_u32(vceqq_f32(r, r)) == 0; }
 inline bool any_nan(float64x2_t r) { return (vgetq_lane_u64(vceqq_f64(r, r), 0) & vgetq_lane_u64(vceqq_f64(r, r), 1)) == 0; }
 #define SCIMITAR_SSE_NEON(NAME, OPF, OPD)                                                  \
@@ -155,7 +166,15 @@ inline X sqrtss(X d, const X& s) { set(d, 0, sqrt(f32(s, 0))); return d; }
 inline X sqrtsd(X d, const X& s) { set(d, 0, sqrt(f64(s, 0))); return d; }
 inline X rcpss(X d, const X& s) { set(d, 0, rcp(f32(s, 0))); return d; }
 inline X rsqrtss(X d, const X& s) { set(d, 0, rsqrt(f32(s, 0))); return d; }
+#if defined(__aarch64__)
+SCIMITAR_SSE_RARE X sqrtps_lanes(X s) { X d; for (int i = 0; i < 4; i++) set(d, i, sqrt(f32(s, i))); return d; }
+inline X sqrtps(X, const X& s) {
+    const float32x4_t r = vsqrtq_f32(vf(s));
+    return __builtin_expect(any_nan(r), 0) ? sqrtps_lanes(s) : xv(r);
+}
+#else
 inline X sqrtps(X, const X& s) { X d; for (int i = 0; i < 4; i++) set(d, i, sqrt(f32(s, i))); return d; }
+#endif
 inline X sqrtpd(X, const X& s) { X d; for (int i = 0; i < 2; i++) set(d, i, sqrt(f64(s, i))); return d; }
 inline X rcpps(X, const X& s) { X d; for (int i = 0; i < 4; i++) set(d, i, rcp(f32(s, i))); return d; }
 inline X rsqrtps(X, const X& s) { X d; for (int i = 0; i < 4; i++) set(d, i, rsqrt(f32(s, i))); return d; }
@@ -189,10 +208,24 @@ template <typename T> inline bool cmp_pred(T a, T b, int p) {
 }
 inline X cmpss(X d, const X& s, int p) { set32(d, 0, cmp_pred(f32(d, 0), f32(s, 0), p) ? ~0u : 0); return d; }
 inline X cmpsd(X d, const X& s, int p) { set64(d, 0, cmp_pred(f64(d, 0), f64(s, 0), p) ? ~0ull : 0); return d; }
+#if defined(__aarch64__)
+inline X cmpps(X d, const X& s, int p) {
+    const float32x4_t a = vf(d), b = vf(s);
+    uint32x4_t r;
+    switch (p & 3) {
+    case 0: r = vceqq_f32(a, b); break;
+    case 1: r = vcltq_f32(a, b); break;
+    case 2: r = vcleq_f32(a, b); break;
+    default: r = vmvnq_u32(vandq_u32(vceqq_f32(a, a), vceqq_f32(b, b))); break;  // unordered
+    }
+    return xv(p & 4 ? vmvnq_u32(r) : r);
+}
+#else
 inline X cmpps(X d, const X& s, int p) {
     for (int i = 0; i < 4; i++) set32(d, i, cmp_pred(f32(d, i), f32(s, i), p) ? ~0u : 0);
     return d;
 }
+#endif
 inline X cmppd(X d, const X& s, int p) {
     for (int i = 0; i < 2; i++) set64(d, i, cmp_pred(f64(d, i), f64(s, i), p) ? ~0ull : 0);
     return d;
@@ -208,22 +241,43 @@ template <typename T> inline Flags ucomi(T a, T b) {
 }
 
 // ---- bitwise and data movement ----
+#if defined(__aarch64__)
+inline X andps(X d, const X& s) { return xv(vandq_u8(vb(d), vb(s))); }
+inline X andnps(X d, const X& s) { return xv(vbicq_u8(vb(s), vb(d))); }
+inline X orps(X d, const X& s) { return xv(vorrq_u8(vb(d), vb(s))); }
+inline X xorps(X d, const X& s) { return xv(veorq_u8(vb(d), vb(s))); }
+#else
 inline X andps(X d, const X& s) { for (int i = 0; i < 16; i++) d.b[i] &= s.b[i]; return d; }
 inline X andnps(X d, const X& s) { for (int i = 0; i < 16; i++) d.b[i] = ~d.b[i] & s.b[i]; return d; }
 inline X orps(X d, const X& s) { for (int i = 0; i < 16; i++) d.b[i] |= s.b[i]; return d; }
 inline X xorps(X d, const X& s) { for (int i = 0; i < 16; i++) d.b[i] ^= s.b[i]; return d; }
-
+#endif
+#if defined(__aarch64__)
+inline X shufps(const X& d, const X& s, int imm) {
+    const uint32x4_t a = vu(d), b = vu(s);
+    return xv(uint32x4_t{a[imm & 3], a[imm >> 2 & 3], b[imm >> 4 & 3], b[imm >> 6 & 3]});
+}
+#else
 inline X shufps(const X& d, const X& s, int imm) {
     X r;
     set32(r, 0, u32(d, imm & 3)), set32(r, 1, u32(d, imm >> 2 & 3));
     set32(r, 2, u32(s, imm >> 4 & 3)), set32(r, 3, u32(s, imm >> 6 & 3));
     return r;
 }
+#endif
 inline X shufpd(const X& d, const X& s, int imm) {
     X r;
     set64(r, 0, u64(d, imm & 1)), set64(r, 1, u64(s, imm >> 1 & 1));
     return r;
 }
+#if defined(__aarch64__)
+inline X unpcklps(const X& d, const X& s) { return xv(vzip1q_u32(vu(d), vu(s))); }
+inline X unpckhps(const X& d, const X& s) { return xv(vzip2q_u32(vu(d), vu(s))); }
+inline X unpcklpd(const X& d, const X& s) { return xv(vzip1q_u64(vq(d), vq(s))); }
+inline X unpckhpd(const X& d, const X& s) { return xv(vzip2q_u64(vq(d), vq(s))); }
+inline X movhlps(X d, const X& s) { return xv(vzip2q_u64(vq(s), vq(d))); }
+inline X movlhps(X d, const X& s) { return xv(vzip1q_u64(vq(d), vq(s))); }
+#else
 inline X unpcklps(const X& d, const X& s) {
     X r;
     set32(r, 0, u32(d, 0)), set32(r, 1, u32(s, 0)), set32(r, 2, u32(d, 1)), set32(r, 3, u32(s, 1));
@@ -238,6 +292,7 @@ inline X unpcklpd(const X& d, const X& s) { X r; set64(r, 0, u64(d, 0)), set64(r
 inline X unpckhpd(const X& d, const X& s) { X r; set64(r, 0, u64(d, 1)), set64(r, 1, u64(s, 1)); return r; }
 inline X movhlps(X d, const X& s) { set64(d, 0, u64(s, 1)); return d; }
 inline X movlhps(X d, const X& s) { set64(d, 1, u64(s, 0)); return d; }
+#endif
 inline uint32_t movmskps(const X& s) {
     uint32_t m = 0;
     for (int i = 0; i < 4; i++) m |= (u32(s, i) >> 31) << i;
@@ -267,12 +322,17 @@ inline X cvttpd2dq(X, const X& s) {
     for (int i = 0; i < 2; i++) set32(d, i, (uint32_t)cvtt_i32(f64(s, i)));
     return d;
 }
+#if defined(__aarch64__)
+inline X cvtps2pd(X, const X& s) { return xv(vcvt_f64_f32(vget_low_f32(vf(s)))); }
+inline X cvtpd2ps(X, const X& s) { return xv(vcombine_f32(vcvt_f32_f64(vd(s)), vdup_n_f32(0))); }
+#else
 inline X cvtps2pd(X, const X& s) { X d; for (int i = 0; i < 2; i++) set(d, i, (double)f32(s, i)); return d; }
 inline X cvtpd2ps(X, const X& s) {
     X d{};
     for (int i = 0; i < 2; i++) set(d, i, (float)f64(s, i));
     return d;
 }
+#endif
 
 // ---- SSE2 integer ----
 inline X paddd(X d, const X& s) { for (int i = 0; i < 4; i++) set32(d, i, u32(d, i) + u32(s, i)); return d; }
@@ -310,6 +370,25 @@ inline X psraw(X d, uint64_t n) {
     for (int i = 0; i < 8; i++) set16(d, i, (uint16_t)((int16_t)u16(d, i) >> (n > 15 ? 15 : n)));
     return d;
 }
+#if defined(__aarch64__)
+#define SCIMITAR_EXT(N) case N: return xv(vextq_u8(lo, hi, N));
+#define SCIMITAR_EXT_ALL                                                                    \
+    SCIMITAR_EXT(0) SCIMITAR_EXT(1) SCIMITAR_EXT(2) SCIMITAR_EXT(3) SCIMITAR_EXT(4)         \
+    SCIMITAR_EXT(5) SCIMITAR_EXT(6) SCIMITAR_EXT(7) SCIMITAR_EXT(8) SCIMITAR_EXT(9)         \
+    SCIMITAR_EXT(10) SCIMITAR_EXT(11) SCIMITAR_EXT(12) SCIMITAR_EXT(13) SCIMITAR_EXT(14)    \
+    SCIMITAR_EXT(15)
+inline X pslldq(const X& d, int n) {
+    if (n == 0) return d;
+    const uint8x16_t lo = vdupq_n_u8(0), hi = vb(d);
+    switch (16 - n) { SCIMITAR_EXT_ALL default: return X{}; }
+}
+inline X psrldq(const X& d, int n) {
+    const uint8x16_t lo = vb(d), hi = vdupq_n_u8(0);
+    switch (n) { SCIMITAR_EXT_ALL default: return X{}; }
+}
+#undef SCIMITAR_EXT_ALL
+#undef SCIMITAR_EXT
+#else
 inline X pslldq(const X& d, int n) {
     X r{};
     if (n > 15) return r;
@@ -322,6 +401,7 @@ inline X psrldq(const X& d, int n) {
     for (int i = 0; i + n < 16; i++) r.b[i] = d.b[i + n];
     return r;
 }
+#endif
 inline X punpcklbw(const X& d, const X& s) { X r; for (int i = 0; i < 8; i++) r.b[2 * i] = d.b[i], r.b[2 * i + 1] = s.b[i]; return r; }
 inline X punpckhbw(const X& d, const X& s) { X r; for (int i = 0; i < 8; i++) r.b[2 * i] = d.b[8 + i], r.b[2 * i + 1] = s.b[8 + i]; return r; }
 inline X punpcklwd(const X& d, const X& s) { X r; for (int i = 0; i < 4; i++) set16(r, 2 * i, u16(d, i)), set16(r, 2 * i + 1, u16(s, i)); return r; }
