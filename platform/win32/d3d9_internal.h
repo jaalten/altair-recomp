@@ -36,12 +36,14 @@ struct Surface : Native {
     Surface() { kind = kKind; }
     ~Surface() override;  // frees `data`
     uint32_t width = 0, height = 0, format = 0, usage = 0, pool = 0;
-    uint32_t pitch = 0, data = 0;  // guest memory holding the texels (what LockRect hands out)
+    uint32_t pitch = 0, data = 0;  // guest memory holding the texels (what LockRect hands out); 0: none yet, see texels()
     uint32_t container = 0;        // the texture it is a level of, or 0
     uint32_t level = 0, face = 0;
     id<MTLTexture> tex = nil;      // standalone surfaces (render targets, depth): their own texture
     bool dirty = false;            // guest data newer than the texture
 };
+
+uint32_t texels(Surface* s);  // `data`, allocated at its first use for render targets
 
 struct Texture : Native {
     static constexpr uint32_t kKind = 0xd3d90000u + 2;

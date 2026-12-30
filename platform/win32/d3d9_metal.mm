@@ -2169,7 +2169,7 @@ void r_read_back(Device* d, uint32_t src, uint32_t dst) {
         });
         // Everything recorded so far, this copy last, done on the GPU.
         wait_completed(r, submit(r, true));
-        std::memcpy(gptr(b->data), out.contents, b->pitch * h);
+        std::memcpy(gptr(texels(b)), out.contents, b->pitch * h);
     }
 }
 

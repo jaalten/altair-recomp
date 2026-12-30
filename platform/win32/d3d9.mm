@@ -57,12 +57,21 @@ Buffer::~Buffer() {
     if (mtl) r_buffer_release(mtl, offset, length);
 }
 
+// Render targets and depth surfaces live in their Metal texture only, as they
+// do in video memory on Windows. They get guest memory when a game locks one:
+// with some for each from the start, AC1 ran out of its heap at 5120x2880,
+// where every full-size target takes 59 MB.
+uint32_t texels(Surface* s) {
+    if (!s->data) s->data = galloc(s->pitch * format_rows(s->format, s->height) + 16, 16);
+    return s->data;
+}
+
 uint32_t new_surface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, uint32_t pool, uint32_t container,
                      uint32_t level) {
     auto* s = new Surface;
     s->width = std::max(1u, w), s->height = std::max(1u, h), s->format = fmt, s->usage = usage, s->pool = pool;
     s->pitch = format_pitch(fmt, s->width);
-    s->data = galloc(s->pitch * format_rows(fmt, s->height) + 16, 16);
+    if (!(usage & 3)) texels(s);  // not RENDERTARGET or DEPTHSTENCIL
     s->container = container, s->level = level;
     const uint32_t obj = create(g_vt_surface, s);
     if (container) s->refs = 0;  // owned by the texture
@@ -78,9 +87,9 @@ uint32_t reset_surface(uint32_t obj, uint32_t w, uint32_t h, uint32_t fmt, uint3
     w = std::max(1u, w), h = std::max(1u, h);
     if (s->width != w || s->height != h || s->format != fmt) {
         gfree(s->data);
+        s->data = 0;
         s->width = w, s->height = h, s->format = fmt;
         s->pitch = format_pitch(fmt, w);
-        s->data = galloc(s->pitch * format_rows(fmt, h) + 16, 16);
         s->tex = nil;
     }
     return obj;
@@ -556,7 +565,7 @@ void dv_UpdateSurface(Context& c) {
     if (src && dst && src->format == dst->format && !arg(c, 2) && !arg(c, 4)) {
         const uint32_t rows = format_rows(src->format, std::min(src->height, dst->height));
         for (uint32_t y = 0; y < rows; y++)
-            std::memcpy(gptr(dst->data + y * dst->pitch), gptr(src->data + y * src->pitch), std::min(src->pitch, dst->pitch));
+            std::memcpy(gptr(texels(dst) + y * dst->pitch), gptr(texels(src) + y * src->pitch), std::min(src->pitch, dst->pitch));
         dst->dirty = true;
         if (Texture* t = as<Texture>(dst->container)) t->dirty = true;
     }
@@ -570,7 +579,7 @@ void dv_UpdateTexture(Context& c) {
         for (size_t k = 0; k < src->surfaces.size(); k++) {
             Surface* a = as<Surface>(src->surfaces[k]);
             Surface* b = as<Surface>(dst->surfaces[k]);
-            std::memcpy(gptr(b->data), gptr(a->data), std::min(a->pitch * format_rows(a->format, a->height),
+            std::memcpy(gptr(texels(b)), gptr(texels(a)), std::min(a->pitch * format_rows(a->format, a->height),
                                                                b->pitch * format_rows(b->format, b->height)));
             b->dirty = true;
         }
@@ -1027,7 +1036,7 @@ uint32_t lock_surface(Surface* s, uint32_t out, uint32_t rect) {
         const uint32_t x = rd(rect), y = rd(rect + 4);
         off = (y ? format_rows(s->format, y) : 0) * s->pitch + (x ? format_pitch(s->format, x) : 0);
     }
-    wr(out, s->pitch), wr(out + 4, s->data + off);
+    wr(out, s->pitch), wr(out + 4, texels(s) + off);
     return D3D_OK;
 }
 void sf_LockRect(Context& c) {
@@ -1124,7 +1133,7 @@ void vl_LockBox(Context& c) {
     Surface* sf = as<Surface>(s);
     const uint32_t out = arg(c, 2);
     const uint32_t lh = std::max(1u, t->height >> arg(c, 1));
-    wr(out, sf->pitch), wr(out + 4, sf->pitch * format_rows(sf->format, lh)), wr(out + 8, sf->data);
+    wr(out, sf->pitch), wr(out + 4, sf->pitch * format_rows(sf->format, lh)), wr(out + 8, texels(sf));
     ret(c, D3D_OK, 5);
 }
 void vl_GetLevelDesc(Context& c) {

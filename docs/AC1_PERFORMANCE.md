@@ -27,6 +27,17 @@ room left. It includes about 0.7 ms spent waiting out the cap.
   app. Those are probably `nextDrawable` waiting for a hidden window (it
   gives up after a second); this has not been confirmed.
 
+At 5120x2880 (since render targets no longer take guest memory; before, the game
+stopped with "guest heap exhausted"):
+
+| Scripted scene | Frame rate | Game thread |
+|---|---|---|
+| Village | 59.7 fps | about 15 ms |
+| Sprint over the rooftops | 60 fps | about 10 ms |
+
+Played by hand at 5120x2880 for a few minutes too: 60 fps apart from single slow
+frames and the pauses of up to a second described above.
+
 **Not measured:** Damascus, Acre and Jerusalem, long sessions, other Macs.
 
 ## What was slow
