@@ -3,11 +3,11 @@
 #include "game.h"
 
 // The Windows ports' settings in the launcher: Mode (they start in a window:
-// SCIMITAR_FULL_SCREEN), the frame-rate overlay, skipping the videos before the
-// title (main.cpp), EAX (platform/win32/dsound.cpp), and anisotropic filtering (the Direct3D layer's). Not the
-// Mac ports' aspect, language, button
-// prompt, game option or F4 graphics switches, nor the Metal shader
-// precompile (Direct3D 9 compiles its shaders as they come).
+// SCIMITAR_FULL_SCREEN), and, on by default, the frame-rate overlay, skipping
+// the videos before the title (main.cpp) and EAX (platform/win32/dsound.cpp);
+// and anisotropic filtering (the Direct3D layer's). Not the Mac ports' aspect,
+// language, button prompt, game option or F4 graphics switches, nor the Metal
+// shader precompile (Direct3D 9 compiles its shaders as they come).
 const game::Info game::kInfo = {
     .id = "ac1",
     .title = "Assassin's Creed",
@@ -17,5 +17,5 @@ const game::Info game::kInfo = {
     .saves = "ac1",
     .pad_proxy_selected = 0,
     .game_file = "AssassinsCreed_Dx9.exe",
-    .launcher_settings = "full-screen stats intro eax aniso",
+    .launcher_settings = "full-screen stats+ intro+ eax+ aniso",
 };

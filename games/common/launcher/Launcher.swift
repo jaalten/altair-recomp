@@ -31,6 +31,9 @@ struct LauncherGame {
     // "aniso": anisotropic filtering alone; "metal": the Metal renderer and
     // its shader precompile.
     let settings: Set<String>?
+    // The switches among them that are on until the player changes them
+    // (written with a '+' in launcher_settings: "stats+").
+    var on: Set<String> = []
 
     func supports(_ setting: String) -> Bool { settings?.contains(setting) ?? true }
     // A Mac port, which runs the Mac release's scimitar_sf (not a Windows .exe).
@@ -133,9 +136,9 @@ final class LauncherSettings: ObservableObject {
         textLanguage = string("textLanguage")
         voiceLanguage = string("voiceLanguage")
         prompts = string("prompts")
-        stats = bool("stats", false)
-        skipIntro = bool("skipIntro", false)
-        eax = bool("eax", false)
+        stats = bool("stats", game.on.contains("stats"))
+        skipIntro = bool("skipIntro", game.on.contains("intro"))
+        eax = bool("eax", game.on.contains("eax"))
         options = string("options")
         showAtStart = bool("showAtStart", true)
         graphics = Dictionary(uniqueKeysWithValues: graphicsSettings(game).map { ($0.env, string("graphics.\($0.env)")) })
@@ -642,10 +645,13 @@ struct LauncherView: View {
 private func game(_ id: UnsafePointer<CChar>, _ title: UnsafePointer<CChar>, _ appEnv: UnsafePointer<CChar>,
                   _ appName: UnsafePointer<CChar>, _ defaultApp: UnsafePointer<CChar>,
                   gameFile: String = "Contents/MacOS/scimitar_sf", settings: String = "") -> LauncherGame {
-    LauncherGame(id: String(cString: id), title: String(cString: title), appEnv: String(cString: appEnv),
-                 appName: String(cString: appName), defaultApp: String(cString: defaultApp),
-                 gameFiles: gameFile.split(separator: "|").map(String.init),
-                 settings: settings.isEmpty ? nil : Set(settings.split(separator: " ").map(String.init)))
+    let names = settings.split(separator: " ").map(String.init)
+    let plain = names.map { $0.hasSuffix("+") ? String($0.dropLast()) : $0 }
+    return LauncherGame(id: String(cString: id), title: String(cString: title), appEnv: String(cString: appEnv),
+                        appName: String(cString: appName), defaultApp: String(cString: defaultApp),
+                        gameFiles: gameFile.split(separator: "|").map(String.init),
+                        settings: names.isEmpty ? nil : Set(plain),
+                        on: Set(zip(names, plain).filter { $0 != $1 }.map { $1 }))
 }
 
 #if os(macOS)

@@ -26,7 +26,8 @@ struct Info {
     // .app, Prince of Persia's Cider bundle).
     const char* game_file = "Contents/MacOS/scimitar_sf";
     // The launcher's settings the port supports, separated by spaces
-    // (Launcher.swift, LauncherGame.supports); null: all of them.
+    // (Launcher.swift, LauncherGame.supports); null: all of them. A '+' after
+    // a switch: on until the player turns it off.
     const char* launcher_settings = nullptr;
 };
 
