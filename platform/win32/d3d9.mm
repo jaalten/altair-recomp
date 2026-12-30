@@ -428,6 +428,15 @@ void dv_Present(Context& c) {
         }
         next = std::max(next + period, now);  // a late frame does not earn a burst of short ones
     }
+    // SCIMITAR_HITCH_MS=N: reports each frame that took longer (as the AC2 port).
+    static const double hitch_ms = std::getenv("SCIMITAR_HITCH_MS") ? std::atof(std::getenv("SCIMITAR_HITCH_MS")) : 0;
+    if (hitch_ms > 0) {
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+        if (ms > hitch_ms) std::fprintf(stderr, "hitch: frame %llu took %.0f ms\n", (unsigned long long)d->frames, ms);
+        last = now;
+    }
     ret(c, D3D_OK, 5);
 }
 
@@ -852,6 +861,7 @@ uint32_t make_shader(bool vertex, uint32_t tokens) {
             p += 4 * n;
         }
     }
+    shader_created(*s);
     return create(vertex ? g_vt_vs : g_vt_ps, s);
 }
 

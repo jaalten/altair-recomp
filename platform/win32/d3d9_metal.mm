@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -400,31 +401,61 @@ struct Compiled {
     std::vector<int8_t> bool_of;              // float register -> its bool register, or -1 (built on first draw)
 };
 
-std::unordered_map<std::string, id<MTLLibrary>> g_libraries;
+// The compiled MSL, by its text. The game thread asks for what it draws with;
+// the threads of ShadersAhead (below) fill it before that.
+struct Library {
+    __strong id<MTLLibrary> lib = nil;
+    bool done = false;
+};
+std::mutex g_libraries_mutex;
+std::condition_variable g_libraries_done;
+std::unordered_map<std::string, Library> g_libraries;
 
-id<MTLFunction> function_of(const std::string& msl, const char* entry) {
-    auto it = g_libraries.find(msl);
-    if (it == g_libraries.end()) {
-        NSError* err = nil;
-        MTLCompileOptions* o = [[MTLCompileOptions alloc] init];
-        o.fastMathEnabled = NO;
-        id<MTLLibrary> lib = [metal_device() newLibraryWithSource:@(msl.c_str()) options:o error:&err];
-        if (!lib) {
-            std::fprintf(stderr, "d3d9: MSL does not compile: %s\n", err.localizedDescription.UTF8String);
-            if (std::getenv("SCIMITAR_VERBOSE")) std::fprintf(stderr, "%s\n", msl.c_str());
-        }
-        it = g_libraries.emplace(msl, lib).first;
-    }
-    return it->second ? [it->second newFunctionWithName:@(entry)] : nil;
+// When the game last compiled something it was about to draw with: the
+// threads of ShadersAhead hold back then, as Metal's compiler is shared.
+std::atomic<uint64_t> g_compiled_for_draw{0};
+struct CompilingForDraw {
+    CompilingForDraw() { g_compiled_for_draw = ~0ull; }
+    ~CompilingForDraw() { g_compiled_for_draw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+};
+bool compiling_for_draw() {
+    const uint64_t at = g_compiled_for_draw;
+    return at && (at == ~0ull || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - at < 30'000'000);
 }
 
-Compiled* compile(Shader* s) {
-    if (s->compiled) return static_cast<Compiled*>(s->compiled);
-    auto* c = new Compiled;
-    s->compiled = c;
-    static int next_id = 0;
-    c->id = next_id++;
-    ::scimitar::d3d9::Program p = ::scimitar::d3d9::parse(s->tokens.data(), s->tokens.size());
+id<MTLLibrary> library_of(const std::string& msl) {
+    std::unique_lock<std::mutex> lock(g_libraries_mutex);
+    const auto [it, added] = g_libraries.try_emplace(msl);
+    Library& l = it->second;  // stays where it is while others are added
+    if (!added) {
+        g_libraries_done.wait(lock, [&] { return l.done; });
+        return l.lib;
+    }
+    lock.unlock();
+    NSError* err = nil;
+    MTLCompileOptions* o = [[MTLCompileOptions alloc] init];
+    o.fastMathEnabled = NO;
+    id<MTLLibrary> lib = [metal_device() newLibraryWithSource:@(msl.c_str()) options:o error:&err];
+    if (!lib) {
+        std::fprintf(stderr, "d3d9: MSL does not compile: %s\n", err.localizedDescription.UTF8String);
+        if (std::getenv("SCIMITAR_VERBOSE")) std::fprintf(stderr, "%s\n", msl.c_str());
+    }
+    lock.lock();
+    l.lib = lib, l.done = true;
+    lock.unlock();
+    g_libraries_done.notify_all();
+    return lib;
+}
+
+id<MTLFunction> function_of(const std::string& msl, const char* entry) {
+    id<MTLLibrary> lib = library_of(msl);
+    return lib ? [lib newFunctionWithName:@(entry)] : nil;
+}
+
+// The shader's ARB program and, for pixel shaders, its MSL. Returns why the
+// shader itself could not be translated, if so. (Any thread.)
+std::string translate_shader(const std::vector<uint32_t>& tokens, bool vertex, Compiled* c) {
+    ::scimitar::d3d9::Program p = ::scimitar::d3d9::parse(tokens.data(), tokens.size());
     c->major = p.major;
     ::scimitar::d3d9::ArbOptions o;
     o.transpose_column_matrices = false;  // the engine uploads them as its HLSL reads them
@@ -435,16 +466,33 @@ Compiled* compile(Shader* s) {
     // Booleans become float registers the draw fills, just past the float
     // constants Direct3D has (256 vertex, 224 pixel): the top float registers
     // are in use too (Revelations' bone palettes reach c255).
-    const int first = s->vertex ? 256 : 224;
+    const int first = vertex ? 256 : 224;
     for (int b = 0; b < 16; b++) o.bool_registers[b] = first + b;
     c->bools = o.bool_registers;
     std::string err;
     if (!p.error.empty()) err = p.error;
     else c->arb = ::scimitar::d3d9::to_arb(p, o, &err);
-    if (c->arb.empty()) {
-        trace("shader not translated (%s): fallback", err.c_str());
-        c->arb = ::scimitar::d3d9::fallback_arb(p);
+    if (c->arb.empty()) c->arb = ::scimitar::d3d9::fallback_arb(p);
+    else err.clear();
+    if (!vertex) {
+        arb::Options ao;
+        ao.entry = "ps_main";
+        ao.gl_clip = false;
+        ao.integer_pixel_centers = true;  // vPos
+        c->fragment = arb::translate(c->arb, ao);
     }
+    c->ok = true;
+    return err;
+}
+
+Compiled* compile(Shader* s) {
+    if (s->compiled) return static_cast<Compiled*>(s->compiled);
+    auto* c = new Compiled;
+    s->compiled = c;
+    static int next_id = 0;
+    c->id = next_id++;
+    const std::string err = translate_shader(s->tokens, s->vertex, c);
+    if (!err.empty()) trace("shader not translated (%s): fallback", err.c_str());
     if (const char* dir = std::getenv("SCIMITAR_DUMP_SHADERS")) {
         ::mkdir(dir, 0755);
         char path[1024];
@@ -454,22 +502,11 @@ Compiled* compile(Shader* s) {
             std::fclose(f);
         }
     }
-    if (!s->vertex) {
-        arb::Options ao;
-        ao.entry = "ps_main";
-        ao.gl_clip = false;
-        ao.integer_pixel_centers = true;  // vPos
-        c->fragment = arb::translate(c->arb, ao);
-        if (!c->fragment.ok) trace("fragment ARB -> MSL failed: %s", c->fragment.error.c_str());
-    }
-    c->ok = true;
+    if (!s->vertex && !c->fragment.ok) trace("fragment ARB -> MSL failed: %s", c->fragment.error.c_str());
     return c;
 }
 
-const arb::Program& vertex_program(Compiled* c, uint32_t extra, uint32_t uint_attribs, uint32_t int_attribs) {
-    const auto key = std::make_tuple(extra, uint_attribs, int_attribs);
-    auto it = c->vertex.find(key);
-    if (it != c->vertex.end()) return it->second;
+arb::Program translate_vertex(const Compiled* c, uint32_t extra, uint32_t uint_attribs, uint32_t int_attribs) {
     arb::Options ao;
     ao.entry = "vs_main";
     ao.gl_clip = false;
@@ -478,7 +515,6 @@ const arb::Program& vertex_program(Compiled* c, uint32_t extra, uint32_t uint_at
     ao.uint_attribs = uint_attribs;
     ao.int_attribs = int_attribs;
     arb::Program p = arb::translate(c->arb, ao);
-    if (!p.ok) trace("vertex ARB -> MSL failed: %s", p.error.c_str());
     // D3D9 puts pixel centres on integer coordinates, Metal half a pixel
     // further (D3D9's pixel k is Metal's k + 0.5): positions move half a
     // pixel right and down (buffer 29: 1/viewport size), as Wine does, by a
@@ -496,8 +532,89 @@ const arb::Program& vertex_program(Compiled* c, uint32_t extra, uint32_t uint_at
         const bool none = p.msl[args] == ')';
         p.msl.insert(args, std::string("constant float2& d3d_hp [[buffer(29)]]") + (none ? "" : ",\n        "));
     }
+    return p;
+}
+
+const arb::Program& vertex_program(Compiled* c, uint32_t extra, uint32_t uint_attribs, uint32_t int_attribs) {
+    const auto key = std::make_tuple(extra, uint_attribs, int_attribs);
+    auto it = c->vertex.find(key);
+    if (it != c->vertex.end()) return it->second;
+    arb::Program p = translate_vertex(c, extra, uint_attribs, int_attribs);
+    if (!p.ok) trace("vertex ARB -> MSL failed: %s", p.error.c_str());
     return c->vertex.emplace(key, std::move(p)).first->second;
 }
+
+// Compiles the game's shaders before they are drawn with. A shader takes Metal
+// 20 to 110 ms the first time (later runs find it in the system's cache);
+// at the first draw that held up the frame, a dozen at once when a new place
+// came into view. The game creates all its shaders when it starts, long
+// before most are used: threads here translate and compile them from then on.
+// A draw takes the same MSL from g_libraries, whoever compiled it.
+// SCIMITAR_SHADERS_AHEAD=N: the number of threads (0: off).
+class ShadersAhead {
+public:
+    void add(const Shader& s) {
+        static const int threads = [] {
+            const char* v = std::getenv("SCIMITAR_SHADERS_AHEAD");
+            return v ? std::atoi(v) : 3;
+        }();
+        if (threads <= 0) return;
+        std::lock_guard<std::mutex> lock(m_);
+        likely_.push_back({s.tokens, s.vertex});
+        while (threads_ < threads) threads_++, std::thread([this] { run(); }).detach();
+        cv_.notify_one();
+    }
+
+private:
+    struct Job {
+        std::vector<uint32_t> tokens;
+        bool vertex;
+    };
+
+    void run() {
+        pthread_setname_np("shaders ahead");
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        for (;;) {
+            Job j;
+            bool second;
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                cv_.wait(lock, [&] { return !likely_.empty() || !others_.empty(); });
+                second = likely_.empty();
+                std::deque<Job>& q = second ? others_ : likely_;
+                j = std::move(q.front());
+                q.pop_front();
+            }
+            @autoreleasepool {
+                Compiled c;
+                translate_shader(j.tokens, j.vertex, &c);
+                while (compiling_for_draw()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                if (!j.vertex) {
+                    if (c.fragment.ok) library_of(c.fragment.msl);
+                    continue;
+                }
+                // A vertex shader's MSL depends on which attributes are integers in
+                // the vertex declaration, known only at the draw. The engine's
+                // formats nearly always follow from what the shader reads: bytes
+                // for blend indices and packed values, short positions unless the
+                // mesh is skinned (attribute 7). A wrong guess is compiled for nothing.
+                const uint32_t attribs = translate_vertex(&c, 0, 0, 0).attribs;
+                const uint32_t bytes = attribs & 0x30084, shorts = attribs & 0x80 ? 0 : attribs & 1;
+                if (!second && shorts) {
+                    std::lock_guard<std::mutex> lock(m_);
+                    others_.push_back(j);
+                }
+                const arb::Program p = second ? translate_vertex(&c, 0, 0, 0) : translate_vertex(&c, 0, bytes, shorts);
+                if (p.ok) library_of(p.msl);
+            }
+        }
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<Job> likely_, others_;
+    int threads_ = 0;
+};
 
 // D3D vertex usage (and index) -> generic attribute, as d3d9_arb binds them
 // with separate attributes (no aliasing of tangent and binormal).
@@ -601,6 +718,11 @@ MTLSamplerAddressMode address(uint32_t a) {
 }
 
 }  // namespace
+
+void shader_created(const Shader& s) {
+    static ShadersAhead* const ahead = new ShadersAhead;  // its threads run until the process ends
+    ahead->add(s);
+}
 
 // ---- the renderer ----
 
@@ -1282,6 +1404,7 @@ bool prepare(Device* d, const Streams& st) {
     if (it != r->pipelines.end()) {
         pso = it->second;
     } else {
+        const CompilingForDraw now;
         MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
         for (int k = 0; k < nattrs; k++) {
             const Attr& at = attrs[k];
@@ -1323,9 +1446,8 @@ bool prepare(Device* d, const Streams& st) {
         [fc setConstantValue:&alpha type:MTLDataTypeUInt atIndex:0];
         NSError* err = nil;
         {
-            auto lib = g_libraries.find(cp->fragment.msl);
-            if (lib == g_libraries.end()) function_of(cp->fragment.msl, "ps_main"), lib = g_libraries.find(cp->fragment.msl);
-            pd.fragmentFunction = lib->second ? [lib->second newFunctionWithName:@"ps_main" constantValues:fc error:&err] : nil;
+            id<MTLLibrary> lib = library_of(cp->fragment.msl);
+            pd.fragmentFunction = lib ? [lib newFunctionWithName:@"ps_main" constantValues:fc error:&err] : nil;
         }
         pd.vertexDescriptor = vd;
         const uint32_t masks[4] = {rs[168], rs[190], rs[191], rs[192]};

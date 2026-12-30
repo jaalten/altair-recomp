@@ -78,6 +78,8 @@ struct Shader : Native {
     void* compiled = nullptr;        // the renderer's translation (d3d9_metal.mm)
 };
 
+void shader_created(const Shader& s);  // d3d9_metal.mm: compiles it in the background
+
 struct Declaration : Native {
     static constexpr uint32_t kKind = 0xd3d90000u + 5;
     Declaration() { kind = kKind; }
