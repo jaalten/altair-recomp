@@ -14,6 +14,22 @@
 
 namespace game {
 
+void use_app_folders(const char* name) {
+    const char* home = std::getenv("HOME");
+    if (!home) return;
+    setenv("SCIMITAR_SUPPORT_DIR", (std::string(home) + "/Library/Application Support/" + name + "/saves").c_str(), 0);
+    // The Finder gives an app /dev/null; a terminal or `open --stderr` wins.
+    struct stat now, null;
+    if (fstat(STDERR_FILENO, &now) != 0 || stat("/dev/null", &null) != 0 || !S_ISCHR(now.st_mode) ||
+        now.st_rdev != null.st_rdev)
+        return;
+    const std::string log = std::string(home) + "/Library/Logs/" + name + ".log";
+    std::rename(log.c_str(), (log + ".old").c_str());
+    if (!std::freopen(log.c_str(), "w", stderr)) return;
+    std::setvbuf(stderr, nullptr, _IOLBF, 0);
+    setenv("SCIMITAR_HITCH_MS", "50", 0);  // the log names each frame slower than this
+}
+
 bool run_launcher(int argc, char** argv, const char* default_app) {
     char path[4096];
     uint32_t size = sizeof path;

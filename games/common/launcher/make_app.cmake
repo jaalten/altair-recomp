@@ -5,6 +5,7 @@
 #
 #   -DEXE=build/ac2 -DAPP=build/AC2.app -DID=ac2 -DNAME=AC2
 #   -DTITLE="Assassin's Creed II" -DGAME_APP=<the installed game's .app or folder>
+#   [-DBUNDLE_ID=<default local.scimitar.ID>] [-DVERSION=1.0]
 #   [-DGAME_EXE=<a Windows port's .exe> -DPE_ICON=<tools/pe_icon.cpp's tool>]
 #
 # The icon: the first .icns in GAME_APP's Resources (a Mac release's), else
@@ -16,6 +17,13 @@ foreach(v EXE APP ID NAME TITLE)
         message(FATAL_ERROR "make_app.cmake: ${v} not set")
     endif()
 endforeach()
+
+if(NOT BUNDLE_ID)
+    set(BUNDLE_ID "local.scimitar.${ID}")
+endif()
+if(NOT VERSION)
+    set(VERSION "1.0")
+endif()
 
 file(REMOVE_RECURSE "${APP}")
 file(MAKE_DIRECTORY "${APP}/Contents/MacOS" "${APP}/Contents/Resources")
@@ -57,7 +65,7 @@ file(WRITE "${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\
     <key>CFBundleExecutable</key>
     <string>${ID}</string>
     <key>CFBundleIdentifier</key>
-    <string>local.scimitar.${ID}</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleName</key>
     <string>${NAME}</string>
     <key>CFBundleDisplayName</key>
@@ -65,13 +73,15 @@ file(WRITE "${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
 ${ICON_KEYS}    <key>LSApplicationCategoryType</key>
     <string>public.app-category.action-games</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>LSSupportsGameMode</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

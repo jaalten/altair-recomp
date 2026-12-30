@@ -72,6 +72,9 @@ bool intro_video(const std::string& name) {
 
 int main(int argc, char** argv) {
     using game::kInfo;
+#ifdef SCIMITAR_APP_NAME
+    game::use_app_folders(SCIMITAR_APP_NAME);
+#endif
 #ifdef SCIMITAR_LAUNCHER_DEFAULT_APP
     // Started from its app: the launcher first, which sets $AC1_EXE and the
     // switches from its settings (games/common/launcher).

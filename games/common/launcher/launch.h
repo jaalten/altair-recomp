@@ -13,6 +13,11 @@ namespace game {
 // go to this process's environment. When its window showed, the game starts
 // in a fresh image of the process (execv; does not return). false: the user
 // quit. default_app: where the build found the game (an absolute path).
+// For an app with a name of its own (AC1's): its saves go to
+// ~/Library/Application Support/<name>/saves and, when it is started from the
+// Finder, its messages to ~/Library/Logs/<name>.log. Call it first.
+void use_app_folders(const char* name);
+
 bool run_launcher(int argc, char** argv, const char* default_app);
 
 // The file kInfo.game_file names under `location` (the game's folder or

@@ -136,7 +136,8 @@ void on_file_missing(bool (*f)(const std::string& name));
 // defaults). `key` is a full path, "HKCU\\Software\\...".
 void registry_default_dword(const std::string& key, const std::string& name, uint32_t value);
 // The port's folder for the game's own files outside its install folder:
-// ~/Library/Application Support/scimitar-recomp/<game id>.
+// ~/Library/Application Support/scimitar-recomp/<game id>, or
+// $SCIMITAR_SUPPORT_DIR.
 std::string support_dir();
 
 // Shims reached only through GetProcAddress (not imported by the executable).

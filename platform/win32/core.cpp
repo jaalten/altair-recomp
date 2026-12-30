@@ -287,6 +287,13 @@ void load_process(GuestMemory& m, const recomp::Image& image, const std::string&
 
 std::string support_dir() {
     static const std::string dir = [] {
+        // SCIMITAR_SUPPORT_DIR: the folder itself (AC1's app sets it).
+        if (const char* set = std::getenv("SCIMITAR_SUPPORT_DIR"); set && *set) {
+            const std::string d = set;
+            for (size_t k = 1; k <= d.size(); k++)
+                if (k == d.size() || d[k] == '/') ::mkdir(d.substr(0, k).c_str(), 0755);
+            return d;
+        }
         const char* home = std::getenv("HOME");
         std::string d = std::string(home ? home : "/tmp") + "/Library/Application Support/scimitar-recomp";
         ::mkdir(d.c_str(), 0755);

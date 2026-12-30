@@ -353,7 +353,7 @@ endif()
 # per game, ~2 minutes on 10 cores at -O1) and linked with the platform layer,
 # the common entry point and shell (games/common) and the game's own sources.
 option(SCIMITAR_FULL_IMAGE "Build the ports: translate and compile every function of each game" OFF)
-set(SCIMITAR_GAMES "ac2;acb" CACHE STRING "The games SCIMITAR_FULL_IMAGE builds (those installed)")
+set(SCIMITAR_GAMES "ac1" CACHE STRING "The games SCIMITAR_FULL_IMAGE builds (those installed)")
 set(ACB_APP "${CMAKE_SOURCE_DIR}/../steam_depot/48193_15/Assassin's Creed Brotherhood.app"
     CACHE PATH "Local Assassin's Creed Brotherhood.app (Mac)")
 # Optimization of the generated game code: the render thread spends most of
@@ -412,6 +412,7 @@ function(scimitar_add_app id location app_name app_title)
         add_custom_command(TARGET ${id} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${id}> -DAPP=${CMAKE_BINARY_DIR}/${app_name}.app
                     -DID=${id} -DNAME=${app_name} -DTITLE=${app_title} -DGAME_APP=${location} ${icon_args}
+                    -DBUNDLE_ID=${SCIMITAR_${id}_BUNDLE_ID} -DVERSION=${SCIMITAR_${id}_VERSION}
                     -P ${CMAKE_SOURCE_DIR}/games/common/launcher/make_app.cmake
             COMMENT "Making ${app_name}.app"
             VERBATIM)
@@ -532,6 +533,13 @@ set(ACR_EXE "${CMAKE_SOURCE_DIR}/../windows-releases/Steam/Assassin's Creed Reve
     CACHE FILEPATH "Local Assassin's Creed Revelations (Windows) ACRSP.exe")
 set(POP_EXE "${CMAKE_SOURCE_DIR}/../steam_depot/Prince of Persia.app/Contents/Resources/transgaming/c_drive/Program Files/Ubisoft/Prince of Persia/Prince of Persia.exe"
     CACHE FILEPATH "Local Prince of Persia (2008, Windows, from the Mac Cider release) Prince of Persia.exe")
+# AC1's app: its title, bundle identifier (settings), version, and the name of
+# its folder in Application Support and of its log. A build is a test build,
+# apart from the installed game, unless install.sh says otherwise.
+set(SCIMITAR_ac1_TITLE "Assassin's Creed (test)" CACHE STRING "AC1's app: title")
+set(SCIMITAR_ac1_BUNDLE_ID "io.github.jaalten.altair-recomp.test" CACHE STRING "AC1's app: bundle identifier")
+set(SCIMITAR_ac1_NAME "Altair Recomp Test" CACHE STRING "AC1's app: folder and log name")
+set(SCIMITAR_ac1_VERSION "0" CACHE STRING "AC1's app: version")
 set(SCIMITAR_AC1_GEN_OPT "-O1 -gline-tables-only" CACHE STRING "Optimization flags for AC1's translated code (line tables: atos names the generated line, whose comment is the guest instruction)")
 set(SCIMITAR_ACR_GEN_OPT "-O1 -gline-tables-only" CACHE STRING "Optimization flags for Revelations' translated code")
 set(SCIMITAR_POP_GEN_OPT "-O1 -gline-tables-only" CACHE STRING "Optimization flags for Prince of Persia's translated code")
@@ -619,7 +627,8 @@ if(SCIMITAR_WINDOWS_GAMES)
     add_executable(scimitar-pe-icon tools/pe_icon.cpp)
     if("ac1" IN_LIST SCIMITAR_WINDOWS_GAMES)
         scimitar_add_windows_game(ac1 "${AC1_EXE}" 48 "${SCIMITAR_AC1_GEN_OPT}" games/ac1/main.cpp
-            APP_NAME AC1 APP_TITLE "Assassin's Creed")
+            APP_NAME AC1 APP_TITLE "${SCIMITAR_ac1_TITLE}")
+        target_compile_definitions(ac1 PRIVATE "SCIMITAR_APP_NAME=\"${SCIMITAR_ac1_NAME}\"")
     endif()
     # Revelations creates its window on an engine thread: its entry point runs
     # the guest main thread on a host thread of its own (games/acr/main.cpp).
