@@ -684,12 +684,25 @@ struct Renderer {
     // Occlusion queries: every pass counts into `vis`, a ring of 8-byte counters.
     id<MTLBuffer> vis = nil;
     uint32_t vis_next = 0;
+    uint32_t draws = 0;  // recorded since the last commit
     Query* active_query = nullptr;
 };
 
 namespace {
 
 constexpr uint32_t kUploadSize = 32u << 20;
+
+// SCIMITAR_D3D_QUERY_TRACE=1: every 100 frames, where a frame's time goes (ms from Present).
+struct QTrace {
+    std::mutex m;
+    double t0 = 0, sum[12] = {}, frames = 0;
+    bool first_end = false, first_poll = false;
+};
+QTrace g_qt;
+const bool g_qtrace = std::getenv("SCIMITAR_D3D_QUERY_TRACE") != nullptr;
+double qnow() { return CACurrentMediaTime() * 1000; }
+enum { QFirstEnd, QLastEnd, QFirstPoll, QSpinAt, QSpin, QSpins, QPresentWait, QFrame, QGpuBusy, QBuffers, QGpuStartLag, QEnds };
+void qadd(int k, double v) { std::lock_guard<std::mutex> l(g_qt.m); g_qt.sum[k] += v; }
 
 // ---- recording (game thread) ----
 
@@ -770,6 +783,7 @@ uint64_t submit(Renderer* r, bool commit) {
     Batch* b = r->batch;
     b->commit = commit;
     b->seq = ++r->seq;
+    r->draws = 0;
     std::unique_lock<std::mutex> l(r->lock);
     r->queue.push_back(b);
     if (!r->pool.empty()) {
@@ -836,7 +850,8 @@ void encode(Renderer* r, id<MTLCommandQueue> queue, Batch& b) {
     if (enc) [enc endEncoding];
     if (b.commit) {
         const uint64_t seq = b.seq;
-        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (g_qtrace) qadd(QGpuBusy, (done.GPUEndTime - done.GPUStartTime) * 1000), qadd(QBuffers, 1);
             std::lock_guard<std::mutex> l(r->lock);
             r->completed = std::max(r->completed, seq);
             r->cv.notify_all();
@@ -894,6 +909,17 @@ bool pass(Device* d) {
     for (int k = 0; k < 4; k++) same = same && colors[k] == r->colors[k];
     if (same && !r->pending_clear) return true;
     end_pass(r);
+    // Early commits: between passes, once enough draws are recorded, they go
+    // to the GPU, which then works while the game builds the rest of the
+    // frame. The game reads occlusion queries of the frame it is drawing, and
+    // waited there for a GPU that had only just been given the work. As the
+    // OpenGL ports do (platform/src/metal/backend.mm); a pass boundary costs
+    // no extra loads or stores. SCIMITAR_COMMIT_DRAWS, 0 turns it off.
+    static const uint32_t commit_draws = [] {
+        const char* e = std::getenv("SCIMITAR_COMMIT_DRAWS");
+        return e ? (uint32_t)std::strtoul(e, nullptr, 10) : 300u;
+    }();
+    if (commit_draws && r->draws >= commit_draws) submit(r, true);
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
     for (int k = 0; k < 4; k++) {
         r->colors[k] = colors[k];
@@ -1312,6 +1338,7 @@ bool prepare(Device* d, const Streams& st) {
         r->pipelines[key] = pso;
     }
     if (!pso) return false;
+    r->draws++;
     if (changed(r, kPipeline, (__bridge const void*)pso, 0)) record(r, Op::Pipeline).obj = pso;
     id<MTLDepthStencilState> dss = depth_state_of(d);
     if (changed(r, kDepthState, (__bridge const void*)dss, 0)) record(r, Op::DepthStencil).obj = dss;
@@ -1876,7 +1903,23 @@ void r_present(Device* d) {
         // One frame in flight: the render thread encodes this frame and the
         // GPU runs it while the game builds the next; the frame before must
         // be done before its memory is reused.
+        const double w0 = g_qtrace ? qnow() : 0;
         wait_completed(r, r->prev_frame_seq);
+        if (g_qtrace) {
+            const double t = qnow();
+            qadd(QPresentWait, t - w0);
+            if (g_qt.t0) qadd(QFrame, t - g_qt.t0);
+            g_qt.t0 = t, g_qt.first_end = g_qt.first_poll = false;
+            if (++g_qt.frames == 100) {
+                std::lock_guard<std::mutex> l(g_qt.m);
+                double* q = g_qt.sum;
+                std::fprintf(stderr, "qtrace %llu: frame %.1f ms; first query ends %.1f, first asked %.1f, spin starts %.1f lasts %.1f (%.2f a frame); present waits %.1f; gpu busy %.1f in %.2f buffers; %.0f queries\n",
+                             (unsigned long long)d->frames, q[QFrame] / 100, q[QFirstEnd] / 100, q[QFirstPoll] / 100, q[QSpinAt] / std::max(1.0, q[QSpins]),
+                             q[QSpin] / 100, q[QSpins] / 100, q[QPresentWait] / 100, q[QGpuBusy] / 100, q[QBuffers] / 100, q[QEnds] / 100);
+                std::memset(q, 0, sizeof g_qt.sum);
+                g_qt.frames = 0;
+            }
+        }
         r->prev_frame_seq = seq;
         r->upload = r->uploads[d->frames & 1];
         r->upload_used = 0;
@@ -1984,6 +2027,10 @@ void r_query_issue(Device* d, Query* q, uint32_t flags) {
         r->active_query = nullptr;
         q->batch = r->seq + 1;  // the batch being recorded
         q->ended = true;
+        if (g_qtrace) {
+            qadd(QEnds, 1);
+            if (!g_qt.first_end) g_qt.first_end = true, qadd(QFirstEnd, qnow() - g_qt.t0);
+        }
     }
 }
 
@@ -1991,6 +2038,7 @@ uint32_t r_query_get(Device* d, Query* q, uint64_t* samples) {
     Renderer* r = d->renderer;
     if (!q->ended) return 1;
     if (!q->resolved) {
+        if (g_qtrace && !g_qt.first_poll) g_qt.first_poll = true, qadd(QFirstPoll, qnow() - g_qt.t0);
         uint64_t completed;
         {
             std::lock_guard<std::mutex> l(r->lock);
@@ -2005,7 +2053,9 @@ uint32_t r_query_get(Device* d, Query* q, uint64_t* samples) {
                 q->asked = d->frames;
                 return 1;
             }
+            const double w0 = g_qtrace ? qnow() : 0;
             wait_completed(r, q->batch > r->seq ? submit(r, true) : q->batch);
+            if (g_qtrace) qadd(QSpin, qnow() - w0), qadd(QSpinAt, w0 - g_qt.t0), qadd(QSpins, 1);
         }
         q->result = 0;
         for (uint32_t off : q->slots) q->result += *(const uint64_t*)((const uint8_t*)r->vis.contents + off);
