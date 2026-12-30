@@ -47,7 +47,7 @@ it.
 | *Assassin's Creed II* | Mac 1.0.1 | iPhone, iPad | **Playable with a game pad or keyboard and mouse.** Same build as the Mac's, in a UIKit shell, at the device's native resolution. |
 | *Assassin's Creed Brotherhood* | Mac 1.0.0 | macOS | **Playable.** Menus, Story Mode from the start to the arrival in Rome (Monteriggioni, the siege), saves, keyboard and mouse, game pads. Known: occasional stutter at camera cuts in cutscenes. Multiplayer is not supported. |
 | *Assassin's Creed Brotherhood* | Mac 1.0.0 | iPhone, iPad | **Playable with a game pad or keyboard and mouse.** The story from the start to the arrival in Rome, as on the Mac (played on an iPhone 17). |
-| *Assassin's Creed* (2007) | Windows | macOS | The opening in the Abstergo lab, the Animus menus and the Animus tutorial, at about 50 fps at 2560x1440. Later parts are untested. ([docs/AC1_WINDOWS.md](docs/AC1_WINDOWS.md)) |
+| *Assassin's Creed* (2007) | Windows | macOS | The opening in the Abstergo lab, the Animus menus, the Animus tutorial and the start of the open world. 60 fps (the cap) at 2560x1440 in the places measured, with the optimised build ([docs/AC1_PERFORMANCE.md](docs/AC1_PERFORMANCE.md)). Later parts are untested. ([docs/AC1_WINDOWS.md](docs/AC1_WINDOWS.md)) |
 | *Assassin's Creed Revelations* | Windows | macOS | Menus, voiced videos, gameplay on Animus Island. Known issues in [docs/ACR_WINDOWS.md](docs/ACR_WINDOWS.md). |
 | *Prince of Persia* (2008) | Windows | macOS | From the title screen to the first canyon's gameplay, at 110-120 fps at 2560x1440. Later parts are untested. ([docs/POP_WINDOWS.md](docs/POP_WINDOWS.md)) |
 
@@ -382,6 +382,7 @@ own developer options in [docs/AC2_DEV_OPTIONS.md](docs/AC2_DEV_OPTIONS.md).
 - [docs/PC_DATA.md](docs/PC_DATA.md): AC2 on the Windows release's data
 - [docs/ANVIL_FAMILY.md](docs/ANVIL_FAMILY.md): other games on the engine
 - [docs/NEW_PLATFORMS.md](docs/NEW_PLATFORMS.md): PS Vita, Android, browser, tvOS assessments
+- [docs/AC1_PERFORMANCE.md](docs/AC1_PERFORMANCE.md): how AC1 got to 60 fps, how to build it for speed and measure it
 - [docs/AC1_WINDOWS.md](docs/AC1_WINDOWS.md), [docs/ACR_WINDOWS.md](docs/ACR_WINDOWS.md), [docs/POP_WINDOWS.md](docs/POP_WINDOWS.md): the Windows ports
 
 ## Contributing

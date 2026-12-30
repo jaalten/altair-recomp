@@ -214,12 +214,13 @@ own D3D9 shaders on Metal.
 With New Game it plays the opening in the Abstergo lab (Desmond, Lucy, Vidic), the
 Animus menus and the Animus tutorial (Altaïr, the scholars), all rendered correctly:
 shadow maps, fog, bloom, colour grading, the HUD (also after the 2026-11-06
-Direct3D 9 fixes described in [ACR_WINDOWS.md](ACR_WINDOWS.md)). At 2560x1440 the 3D runs at about
-50 fps on this Mac (one frame in flight). The window fits the screen and takes the
+Direct3D 9 fixes described in [ACR_WINDOWS.md](ACR_WINDOWS.md)). At 2560x1440 it holds the 60 fps
+cap in the places measured (one frame in flight; [AC1_PERFORMANCE.md](AC1_PERFORMANCE.md)). The window fits the screen and takes the
 mouse while the game is active; the game reads the keyboard and mouse through
 DirectInput and a game pad through XInput.
 
-Performance (2026-10-28): the game runs each frame on one thread; its four
+Performance: the work of 2026-12-30, which brought the open world from about 30
+to 60 fps, is in [AC1_PERFORMANCE.md](AC1_PERFORMANCE.md). Before that (2026-10-28): the game runs each frame on one thread; its four
 task workers get little work. In the heaviest scene reached so far (the
 Animus tutorial's crowd) that thread went from 18 to 26 fps:
 - the constant upload no longer walks the bool-register map per parameter,
@@ -227,17 +228,19 @@ Animus tutorial's crowd) that thread went from 18 to 26 fps:
 - the pad is read on the main thread into a snapshot,
 - the x87 runtime has bit-exact fast paths for normal operands (2x).
 
-What remains on that thread: the translated game code itself (about half),
+What remained on that thread then: the translated game code itself (about half),
 the x87 runtime. Metal encoding has since moved to a render thread (the
 crowd scene from 25 to 27 fps), and critical sections got cheaper. Benchmarks run hidden from a
 copied save folder (`HOME=...`) with `SCIMITAR_FPS_LOG=path`; the scripted
 keys follow frame numbers, so compare only runs that took the same path.
 
-Still to check or do: playing by hand (only scripted runs so far, hidden and muted:
-sound has not been heard), the memories past the tutorial (Solomon's Temple, Masyaf),
-saving and loading a game (the profile is written), fixed-function and FVF draws
+Played by hand (2026-12-30): the tutorial and the start of the open world, with sound,
+a DualShock 4 and saves. Some voices of passers-by sound coarse, as if in 8 bits;
+not looked into yet.
+
+Still to check or do: the later memories and the big cities, fixed-function and FVF draws
 (none seen yet), sRGB, the remaining Direct3D methods (each stops the run with its
-name), and performance beyond this first pass.
+name).
 
 What it took at run time, besides the shims:
 - **Code below a function's entry.** A PE function may jump back to code before
@@ -304,7 +307,7 @@ scripts one, as in the Mac ports. Menus answer the pad.
 
 Sound: DirectSound buffers are mixed (volume and pan, 16- and 8-bit PCM) into a host
 output unit at 48 kHz, which drives their play cursors; with `SCIMITAR_MUTE` a timer
-plays them silently. Not yet heard in a run (the author's test runs are muted).
+plays them silently.
 
 3D buffers are attenuated and panned from the listener (velocities and cones are not
 applied); EAX is reported absent.
