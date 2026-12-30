@@ -67,7 +67,7 @@ file(WRITE "${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleName</key>
-    <string>${NAME}</string>
+    <string>${title}</string>
     <key>CFBundleDisplayName</key>
     <string>${title}</string>
     <key>CFBundlePackageType</key>

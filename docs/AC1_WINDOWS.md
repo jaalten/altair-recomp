@@ -326,7 +326,8 @@ to be its headroom) and 1 to 2 dB below OpenAL Soft's. Not reproduced: the exact
 echoes, panning and modulation. It has not been compared with a recording of a
 real card.
 
-**Building and running**: AC1 is built with the other ports
+**Building and running**: `install.sh` builds the optimised app and installs it
+(see the [README](../README.md)). By hand, AC1 is built with the other ports
 (`-DSCIMITAR_FULL_IMAGE=ON -DSCIMITAR_GAMES=ac1 -DAC1_EXE=/path/to/AssassinsCreed_Dx9.exe`)
 and makes `ac1` and `AC1.app`, which shows the launcher first. `$AC1_EXE` (the .exe
 or its folder) overrides the built-in location. `SCIMITAR_FULL_SCREEN=1` starts in
@@ -334,4 +335,5 @@ full screen; `SCIMITAR_WIN32_CPUS` sets the processor count the game sees (4 by
 default). Frames are held to at most 60 a second (`SCIMITAR_MAX_FPS`, 0 for no
 limit), as Windows players cap it. Known issue: bodies can still stretch after
 kills and hits; the cap does not fix that. Profiles and saves go to
-`~/Library/Application Support/scimitar-recomp/ac1`.
+`~/Library/Application Support/Altair Recomp/saves`, or `Altair Recomp Test/saves` for a
+build not made by `install.sh`; `$SCIMITAR_SUPPORT_DIR` overrides the folder.

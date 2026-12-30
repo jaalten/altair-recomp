@@ -18,7 +18,7 @@ room left. It includes about 0.7 ms spent waiting out the cap.
 | Sprint over the rooftops | not measured | 60 fps | about 9 ms |
 
 - "Before" is a build with `-O2` everywhere, which is already faster than the
-  README's command (see Building).
+  plain CMake build (see Building).
 - In the village, everything up to the profile-guided build brought the thread
   to 16.2-16.7 ms; the single NaN check, the vector type and the cheaper draws
   then to 12.2-12.5 ms (three alternating rounds).
@@ -57,8 +57,8 @@ translation added work that the original never did.
 | Constants | ranges worked out at every draw | once per program | `d3d9_metal.mm` |
 | Shaders | compiled at their first draw, 20-110 ms each | in the background from creation | `ShadersAhead`, `d3d9_metal.mm` |
 
-The early commits come from this repository's AC2 port. Link-time
-optimisation with a recorded profile is what the GTA IV recompilation uses.
+The early commits come from the AC2 port. Link-time optimisation is also what
+the GTA IV recompilation (liberty-pro-max) uses.
 
 ### Registers across calls
 
@@ -110,31 +110,41 @@ Persia share this code and have **not** been built or run with it.
 
 ## Building
 
-The README's command sets no optimisation level for the runtime, the Windows layer
-and the renderer. For speed:
+`install.sh` in the root of the repository builds with everything here: `-O2`, link-time
+optimisation, and a recorded profile, `games/ac1/profile.proftext`. A plain CMake build
+is far slower: it sets no optimisation level for the runtime, the Windows layer and the
+renderer.
 
-```bash
-OPT="-O2 -flto=thin -fprofile-instr-use=$PWD/ac1.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
-cmake -S . -B build-fast -DSCIMITAR_FULL_IMAGE=ON -DSCIMITAR_GAMES=ac1 \
-  -DAC1_EXE=/path/to/AssassinsCreed_Dx9.exe \
-  "-DCMAKE_CXX_FLAGS=$OPT" "-DCMAKE_OBJCXX_FLAGS=$OPT" \
-  "-DCMAKE_EXE_LINKER_FLAGS=-flto=thin" "-DSCIMITAR_AC1_GEN_OPT=$OPT -gline-tables-only"
-cmake --build build-fast -j 7 --target ac1
-```
-
-Without a profile, leave out the three options about it. To record one, build in
-another folder with `-O2 -fprofile-instr-generate` for the three compile options
-and `-fprofile-instr-generate` for the linker, play the slow places with
-`LLVM_PROFILE_FILE="$PWD/run%c.profraw"` set, and merge:
+To record a profile of your own, configure another folder with
+`-O2 -fprofile-instr-generate` for `CMAKE_CXX_FLAGS`, `CMAKE_OBJCXX_FLAGS` and
+`SCIMITAR_AC1_GEN_OPT`, and `-fprofile-instr-generate` for `CMAKE_EXE_LINKER_FLAGS`.
+Play the slow places with `LLVM_PROFILE_FILE="$PWD/run%c.profraw"` set, merge the
+result, and name it in `local.env` for `install.sh`:
 
 ```bash
 xcrun llvm-profdata merge -o ac1.profdata run*.profraw
+echo "ALTAIR_PROFILE=$PWD/ac1.profdata" >> local.env
 ```
 
 `%c` keeps the profile on disk while the game runs, which is needed because it
 quits without running exit handlers. A profile belongs to one version of the
-translator; record it again after changing the generated code. It is made from the
-game's code, so it does not go into this repository.
+translator; record it again after changing the generated code.
+
+The profile in the repository is a shortened one (`tools/ac1/shorten_profile.py`): only the
+functions that ran, as text, with their label, a checksum of their shape and how often
+each part ran. It holds no instructions, names or data of the game.
+
+What the profiles bring, in the village at 5120x2880 on an M2 Pro (game thread, two
+runs each; all held 60 fps):
+
+| Build | Time per frame |
+|---|---|
+| Full profile | 13.4 and 13.6 ms |
+| Shortened profile (this repository's) | 13.4 and 13.4 ms |
+| No profile | 14.6 and 14.7 ms |
+
+`-mcpu=apple-m1`, `-fno-stack-protector` and `-O3` made no measurable difference on
+top of a profile. `-ffast-math` is not used on purpose: it changes results.
 
 ## Measuring
 
@@ -147,10 +157,10 @@ game's code, so it does not go into this repository.
 | `SCIMITAR_SHADERS_AHEAD=N` | background shader threads (3; 0 = off) |
 | `SCIMITAR_RECOMP_CHECK=1`, `2`, `3` | set while *translating*: builds in the checks above (slow) |
 
-F6 shows the statistics in the game. To log a session of the app:
+F6 shows the statistics in the game. The app writes the slow frames to `~/Library/Logs/Altair Recomp.log` by itself. To log more:
 
 ```bash
-open --env SCIMITAR_FPS_LOG=/tmp/fps.txt --env SCIMITAR_HITCH_MS=25 --stderr /tmp/ac1.log AC1.app
+open --env SCIMITAR_FPS_LOG=/tmp/fps.txt --env SCIMITAR_HITCH_MS=25 --stderr /tmp/ac1.log -a "Assassin's Creed"
 ```
 
 Compare builds in alternating runs of the same script: at the cap the frame rate no

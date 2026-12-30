@@ -18,3 +18,8 @@ scimitar_sf
 acbmp_sf
 steam_depot/
 games/*/local/
+
+# Settings and profiles of this Mac (install.sh)
+local.env
+*.profdata
+*.profraw
