@@ -1,5 +1,8 @@
 #pragma once
 #include <cstdint>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "scimitar/x87.h"
 
@@ -15,7 +18,13 @@ struct Context {
     uint32_t eflags = 0x202;  // IF set, reserved bit 1 set
     uint8_t df = 0;           // direction flag (cld/std), used by string instructions
 
+    // On arm64 the vector member makes the compiler keep a register's local copy
+    // in one vector register; as bytes alone it is cut into pieces.
+#if defined(__aarch64__)
+    union alignas(16) Xmm { uint8x16_t v; uint8_t b[16]; };
+#else
     struct alignas(16) Xmm { uint8_t b[16]; };
+#endif
     Xmm xmm[8] = {};
     uint32_t mxcsr = 0x1f80;
     X87 fpu;

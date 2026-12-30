@@ -25,6 +25,24 @@ namespace scimitar::sse {
 using X = Context::Xmm;
 
 // ---- lanes ----
+#if defined(__aarch64__)
+inline float f32(const X& x, int i) { return vreinterpretq_f32_u8(x.v)[i]; }
+inline double f64(const X& x, int i) { return vreinterpretq_f64_u8(x.v)[i]; }
+inline uint32_t u32(const X& x, int i) { return vreinterpretq_u32_u8(x.v)[i]; }
+inline uint64_t u64(const X& x, int i) { return vreinterpretq_u64_u8(x.v)[i]; }
+inline uint16_t u16(const X& x, int i) { return vreinterpretq_u16_u8(x.v)[i]; }
+inline void set(X& x, int i, float v) { float32x4_t t = vreinterpretq_f32_u8(x.v); t[i] = v; x.v = vreinterpretq_u8_f32(t); }
+inline void set(X& x, int i, double v) { float64x2_t t = vreinterpretq_f64_u8(x.v); t[i] = v; x.v = vreinterpretq_u8_f64(t); }
+inline void set32(X& x, int i, uint32_t v) { uint32x4_t t = vreinterpretq_u32_u8(x.v); t[i] = v; x.v = vreinterpretq_u8_u32(t); }
+inline void set64(X& x, int i, uint64_t v) { uint64x2_t t = vreinterpretq_u64_u8(x.v); t[i] = v; x.v = vreinterpretq_u8_u64(t); }
+inline void set16(X& x, int i, uint16_t v) { uint16x8_t t = vreinterpretq_u16_u8(x.v); t[i] = v; x.v = vreinterpretq_u8_u16(t); }
+
+inline X zero() { return X{vdupq_n_u8(0)}; }
+inline X from32(uint32_t v) { return X{vreinterpretq_u8_u32(vsetq_lane_u32(v, vdupq_n_u32(0), 0))}; }
+inline X from64(uint64_t v) { return X{vreinterpretq_u8_u64(vsetq_lane_u64(v, vdupq_n_u64(0), 0))}; }
+inline X ld128(const uint8_t* M, uint32_t a) { return X{vld1q_u8(M + a)}; }
+inline void st128(uint8_t* M, uint32_t a, const X& x) { vst1q_u8(M + a, x.v); }
+#else
 inline float f32(const X& x, int i) { float v; std::memcpy(&v, x.b + 4 * i, 4); return v; }
 inline double f64(const X& x, int i) { double v; std::memcpy(&v, x.b + 8 * i, 8); return v; }
 inline uint32_t u32(const X& x, int i) { uint32_t v; std::memcpy(&v, x.b + 4 * i, 4); return v; }
@@ -41,6 +59,7 @@ inline X from32(uint32_t v) { X x{}; set32(x, 0, v); return x; }
 inline X from64(uint64_t v) { X x{}; set64(x, 0, v); return x; }
 inline X ld128(const uint8_t* M, uint32_t a) { X x; std::memcpy(x.b, M + a, 16); return x; }
 inline void st128(uint8_t* M, uint32_t a, const X& x) { std::memcpy(M + a, x.b, 16); }
+#endif
 
 // ---- NaN handling ----
 inline float bits_f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
@@ -118,16 +137,16 @@ SCIMITAR_SSE_PACKED_LANES(max, max)
 #undef SCIMITAR_SSE_PACKED_LANES
 
 #if defined(__aarch64__)
-inline float32x4_t vf(const X& x) { float32x4_t v; std::memcpy(&v, x.b, 16); return v; }
-inline float64x2_t vd(const X& x) { float64x2_t v; std::memcpy(&v, x.b, 16); return v; }
-inline X xv(float32x4_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
-inline X xv(float64x2_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
-inline uint8x16_t vb(const X& x) { uint8x16_t v; std::memcpy(&v, x.b, 16); return v; }
-inline uint32x4_t vu(const X& x) { uint32x4_t v; std::memcpy(&v, x.b, 16); return v; }
-inline uint64x2_t vq(const X& x) { uint64x2_t v; std::memcpy(&v, x.b, 16); return v; }
-inline X xv(uint8x16_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
-inline X xv(uint32x4_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
-inline X xv(uint64x2_t v) { X x; std::memcpy(x.b, &v, 16); return x; }
+inline float32x4_t vf(const X& x) { return vreinterpretq_f32_u8(x.v); }
+inline float64x2_t vd(const X& x) { return vreinterpretq_f64_u8(x.v); }
+inline X xv(float32x4_t v) { return X{vreinterpretq_u8_f32(v)}; }
+inline X xv(float64x2_t v) { return X{vreinterpretq_u8_f64(v)}; }
+inline uint8x16_t vb(const X& x) { return x.v; }
+inline uint32x4_t vu(const X& x) { return vreinterpretq_u32_u8(x.v); }
+inline uint64x2_t vq(const X& x) { return vreinterpretq_u64_u8(x.v); }
+inline X xv(uint8x16_t v) { return X{v}; }
+inline X xv(uint32x4_t v) { return X{vreinterpretq_u8_u32(v)}; }
+inline X xv(uint64x2_t v) { return X{vreinterpretq_u8_u64(v)}; }
 inline bool any_nan(float32x4_t r) { return vminvq_u32(vceqq_f32(r, r)) == 0; }
 inline bool any_nan(float64x2_t r) { return (vgetq_lane_u64(vceqq_f64(r, r), 0) & vgetq_lane_u64(vceqq_f64(r, r), 1)) == 0; }
 #define SCIMITAR_SSE_NEON(NAME, OPF, OPD)                                                  \
@@ -178,6 +197,63 @@ inline X sqrtps(X, const X& s) { X d; for (int i = 0; i < 4; i++) set(d, i, sqrt
 inline X sqrtpd(X, const X& s) { X d; for (int i = 0; i < 2; i++) set(d, i, sqrt(f64(s, i))); return d; }
 inline X rcpps(X, const X& s) { X d; for (int i = 0; i < 4; i++) set(d, i, rcp(f32(s, i))); return d; }
 inline X rsqrtps(X, const X& s) { X d; for (int i = 0; i < 4; i++) set(d, i, rsqrt(f32(s, i))); return d; }
+
+// The same operations without the NaN rules, for code that checks its last
+// results instead of every one (recomp/src/emit.cpp, NanRun): right unless a
+// result is NaN. ok_s and ok_d give the lanes of `x` in MASK (32-bit lanes) that
+// are numbers, all others counting as such.
+namespace fast {
+#if defined(__aarch64__)
+#define SCIMITAR_SSE_FAST(NAME, OP, OPF, OPD)                                                  \
+    inline X NAME##ss(X d, const X& s) { set(d, 0, f32(d, 0) OP f32(s, 0)); return d; }       \
+    inline X NAME##sd(X d, const X& s) { set(d, 0, f64(d, 0) OP f64(s, 0)); return d; }       \
+    inline X NAME##ps(X d, const X& s) { return xv(OPF(vf(d), vf(s))); }                      \
+    inline X NAME##pd(X d, const X& s) { return xv(OPD(vd(d), vd(s))); }
+SCIMITAR_SSE_FAST(add, +, vaddq_f32, vaddq_f64)
+SCIMITAR_SSE_FAST(sub, -, vsubq_f32, vsubq_f64)
+SCIMITAR_SSE_FAST(mul, *, vmulq_f32, vmulq_f64)
+SCIMITAR_SSE_FAST(div, /, vdivq_f32, vdivq_f64)
+#undef SCIMITAR_SSE_FAST
+inline X sqrtss(X d, const X& s) { set(d, 0, std::sqrt(f32(s, 0))); return d; }
+inline X sqrtsd(X d, const X& s) { set(d, 0, std::sqrt(f64(s, 0))); return d; }
+inline X sqrtps(X, const X& s) { return xv(vsqrtq_f32(vf(s))); }
+inline X sqrtpd(X, const X& s) { return xv(vsqrtq_f64(vd(s))); }
+inline X rcpss(X d, const X& s) { set(d, 0, 1.0f / f32(s, 0)); return d; }
+inline X rcpps(X, const X& s) { return xv(vdivq_f32(vdupq_n_f32(1), vf(s))); }
+inline X rsqrtss(X d, const X& s) { set(d, 0, 1.0f / std::sqrt(f32(s, 0))); return d; }
+inline X rsqrtps(X, const X& s) { return xv(vdivq_f32(vdupq_n_f32(1), vsqrtq_f32(vf(s)))); }
+#else
+using sse::addss; using sse::addsd; using sse::addps; using sse::addpd;
+using sse::subss; using sse::subsd; using sse::subps; using sse::subpd;
+using sse::mulss; using sse::mulsd; using sse::mulps; using sse::mulpd;
+using sse::divss; using sse::divsd; using sse::divps; using sse::divpd;
+using sse::sqrtss; using sse::sqrtsd; using sse::sqrtps; using sse::sqrtpd;
+using sse::rcpss; using sse::rcpps; using sse::rsqrtss; using sse::rsqrtps;
+#endif
+}  // namespace fast
+#if defined(__aarch64__)
+template <int MASK> inline uint32x4_t ok_s(const X& x) {
+    float32x4_t v = vf(x);
+    if constexpr (MASK == 1) v = vdupq_laneq_f32(v, 0);
+    uint32x4_t r = vceqq_f32(v, v);
+    if constexpr (MASK != 1 && MASK != 15) {
+        const uint32x4_t others = {MASK & 1 ? 0 : ~0u, MASK & 2 ? 0 : ~0u, MASK & 4 ? 0 : ~0u, MASK & 8 ? 0 : ~0u};
+        r = vorrq_u32(r, others);
+    }
+    return r;
+}
+template <int MASK> inline uint32x4_t ok_d(const X& x) {
+    float64x2_t v = vd(x);
+    if constexpr (MASK == 3) v = vdupq_laneq_f64(v, 0);
+    if constexpr (MASK == 12) v = vdupq_laneq_f64(v, 1);
+    return vreinterpretq_u32_u64(vceqq_f64(v, v));
+}
+inline bool all_ok(uint32x4_t r) { return vminvq_u32(r) != 0; }
+#else
+template <int MASK> inline bool ok_s(const X&) { return true; }  // `fast` is exact here
+template <int MASK> inline bool ok_d(const X&) { return true; }
+inline bool all_ok(bool r) { return r; }
+#endif
 
 // SSE3 horizontal adds.
 inline X haddps(X d, const X& s) {

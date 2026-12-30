@@ -139,7 +139,7 @@ static int image_mode(const std::string& path, std::vector<std::string> roots,
 
     RegAbi regs;
     if (image.is_pe()) {
-        if (const char* v = std::getenv("SCIMITAR_RECOMP_CHECK")) regs.check = std::atoi(v);
+        if (const char* v = std::getenv("SCIMITAR_RECOMP_CHECK")) regs.check = std::atoi(v) == 3 ? 0 : std::atoi(v);  // 3: emit.cpp, NanRun
         regs.analyse(image, overridden, abi);
     }
 

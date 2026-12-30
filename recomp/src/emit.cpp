@@ -2632,6 +2632,286 @@ void RegAbi::analyse(const Image& image, const std::set<uint32_t>& overridden, c
                          "%zu read vector registers of their caller, %zu return them\n", fs.size(), keeps_all, bal, xmm_in, xmm_out);
 }
 
+// ---- one NaN check for a stretch of SSE arithmetic ----
+// arm64 computes what x86 does except for the bits of some NaNs (the sign of a
+// generated one, which of two operands is passed on), so sse.h checks every
+// result. But NaN operands give NaN results: when the last value of a chain is
+// a number, so was every value it came from. So in straight-line code without
+// writes to memory the operations run unchecked (sse::fast), and the registers
+// that may hold a NaN's wrong bits are checked together where those bits could
+// be seen: before a store, a bitwise operation, a jump, a call. When one is a
+// NaN, the stretch is redone from its starting registers with the exact
+// operations. Comparisons and conversions to integers treat all NaNs alike.
+class NanRun {
+public:
+    NanRun(std::string& body, const DecodedFunction& fn, const std::set<uint32_t>& labels)
+        : body_(body), fn_(fn), labels_(labels) {}
+
+    // Before `i` is emitted: ends the run unless `i` can be part of it, and
+    // starts one with it if there is none.
+    void before(const Insn& i) {
+        const uint32_t next = i.addr + i.in.length;
+        inside_ = false;
+        if (!i.falls_through || i.xfer != Xfer::None || !fn_.insns.count(next) || fn_.falls_into.count(next)) return flush(i.addr);
+        State s = active_ ? state_ : State{};
+        int step = apply(i, s);
+        if (step < 0 && active_) flush(i.addr), s = State{}, step = apply(i, s);
+        if (step < 0) return;
+        if (!active_) active_ = true, start_ = body_.size(), count_ = 0;
+        state_ = s, count_ += step, inside_ = true;
+    }
+    bool inside() const { return inside_; }
+
+    // Ends the run; `next` is the instruction that comes after it.
+    void flush(uint32_t next) {
+        if (!active_) return;
+        active_ = false, inside_ = false;
+        const State s = state_;
+        if (count_ < 2) return;
+        const std::string exact = body_.substr(start_);
+        for (const char* w : {"wr8(", "wr16(", "wr32(", "wr64(", "wr80(", "st128(", "c.fpu", "(c)", "(c,", "goto ", "fatal(", "return"})
+            if (exact.find(w) != std::string::npos) throw EmitError(fmt("NaN run with %s before %08x", w, next));
+        std::string fast = exact;
+        static const char* kOps[] = {"addss", "subss", "mulss", "divss", "addsd", "subsd", "mulsd", "divsd", "addps", "subps", "mulps", "divps",
+                                     "addpd", "subpd", "mulpd", "divpd", "sqrtss", "sqrtsd", "sqrtps", "sqrtpd", "rcpss", "rcpps", "rsqrtss", "rsqrtps"};
+        for (const char* op : kOps) {
+            const std::string from = fmt("sse::%s(", op), to = fmt("sse::fast::%s(", op);
+            for (size_t p = fast.find(from); p != std::string::npos; p = fast.find(from, p + to.size())) fast.replace(p, from.size(), to);
+        }
+        std::string ok;
+        for (int k = 0; k < 8; k++)
+            if (s.lanes[k] && !dead_from(next, k))
+                ok += fmt("%ssse::ok_%c<%d>(c.xmm[%d])", ok.empty() ? "" : " & ", s.dbl[k] ? 'd' : 's', s.lanes[k], k);
+        body_.resize(start_);
+        const RegUse r = text_registers(exact);
+        std::string save, back;
+        for (int k = 0; k < 8; k++)
+            if ((r.def | r.may) >> k & 1) save += fmt("        const uint32_t s%d = %s;\n", k, kRegField[k]), back += fmt("            %s = s%d;\n", kRegField[k], k);
+        for (int k = 0; k < 8; k++)
+            if ((r.def | r.may) >> (8 + k) & 1)
+                save += fmt("        const sse::X v%d = c.xmm[%d];\n", k, k), back += fmt("            c.xmm[%d] = v%d;\n", k, k);
+        static const bool check = std::getenv("SCIMITAR_RECOMP_CHECK") && std::atoi(std::getenv("SCIMITAR_RECOMP_CHECK")) == 3;
+        if (check) {  // both ways, and compared
+            std::string keep, same;
+            for (int k = 0; k < 8; k++)
+                if ((r.def | r.may) >> k & 1) keep += fmt("            const uint32_t t%d = %s;\n", k, kRegField[k]), same += fmt(" && t%d == %s", k, kRegField[k]);
+            for (int k = 0; k < 8; k++)
+                if ((r.def | r.may) >> (8 + k) & 1 && !(s.lanes[k] && dead_from(next, k)))
+                    keep += fmt("            const sse::X w%d = c.xmm[%d];\n", k, k), same += fmt(" && !std::memcmp(&w%d, &c.xmm[%d], 16)", k, k);
+            body_ += "    {\n" + save + fast + "        const bool good = " + (ok.empty() ? "true" : "sse::all_ok(" + ok + ")") + ";\n        {\n" + keep +
+                     "            const bool f0 = cf, f1 = pf, f2 = zf, f3 = sf, f4 = of;\n" + back + exact +
+                     "            nan_run_checked(" + fmt("0x%08x", next) + ", good, f0 == cf && f1 == pf && f2 == zf && f3 == sf && f4 == of" + same + ");\n        }\n    }\n";
+            return;
+        }
+        if (ok.empty()) {  // nothing that could be a NaN is left: compared or converted
+            body_ += fast;
+            return;
+        }
+        body_ += "    {\n" + save + fast + "        if (__builtin_expect(!sse::all_ok(" + ok + "), 0)) {\n" + back + exact + "        }\n    }\n";
+    }
+
+private:
+    // Per xmm register: the 32-bit lanes that may hold a NaN's wrong bits, and
+    // whether they are doubles (then lanes in pairs).
+    struct State {
+        uint8_t lanes[8] = {};
+        bool dbl[8] = {};
+    };
+    static int xmm_of(const ZydisDecodedOperand& o) { return o.type == ZYDIS_OPERAND_TYPE_REGISTER && o.reg.value >= ZYDIS_REGISTER_XMM0 && o.reg.value <= ZYDIS_REGISTER_XMM7 ? o.reg.value - ZYDIS_REGISTER_XMM0 : -1; }
+
+    // The effect of `i` on `s`: how many checks it saves (0 or 1), or -1 when
+    // it cannot be part of a run in this state.
+    static int apply(const Insn& i, State& s) {
+        const auto m = i.in.mnemonic;
+        const auto* o = i.ops;
+        const unsigned n = i.in.operand_count_visible;
+        const int d = n > 0 ? xmm_of(o[0]) : -1, r = n > 1 ? xmm_of(o[1]) : -1;
+        for (unsigned k = 0; k < n; k++)
+            if (o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && o[k].reg.value >= ZYDIS_REGISTER_MM0 && o[k].reg.value <= ZYDIS_REGISTER_MM7) return -1;
+        auto lanes = [&](int k) -> uint8_t { return k < 0 ? 0 : s.lanes[k]; };
+        auto single = [&](int k) { return k < 0 || !s.lanes[k] || !s.dbl[k]; };  // nothing marked as double
+        auto dbl = [&](int k) { return k < 0 || !s.lanes[k] || s.dbl[k]; };
+        auto set = [&](uint8_t l, bool is_dbl) { s.lanes[d] = l, s.dbl[d] = is_dbl; };
+        const bool reg0 = n > 0 && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER;
+        const uint32_t imm = n > 2 && o[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? (uint32_t)(o[2].imm.value.u & 0xff) : 0;
+        switch (m) {
+        // Integer code that writes registers only.
+        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB:
+        case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_SHL:
+        case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
+        case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_NEG:
+        case ZYDIS_MNEMONIC_NOT:
+            return reg0 ? 0 : -1;
+        case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_CDQ: case ZYDIS_MNEMONIC_NOP: return 0;
+
+        case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_DIVPS:
+            if (!single(d) || !single(r)) return -1;
+            return set(15, false), 1;
+        case ZYDIS_MNEMONIC_SQRTPS: case ZYDIS_MNEMONIC_RCPPS: case ZYDIS_MNEMONIC_RSQRTPS:
+            if (!single(r)) return -1;
+            return set(15, false), 1;
+        case ZYDIS_MNEMONIC_ADDSS: case ZYDIS_MNEMONIC_SUBSS: case ZYDIS_MNEMONIC_MULSS: case ZYDIS_MNEMONIC_DIVSS:
+        case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_RCPSS: case ZYDIS_MNEMONIC_RSQRTSS:
+            if (!single(d) || !single(r)) return -1;
+            return set(lanes(d) | 1, false), 1;
+        case ZYDIS_MNEMONIC_ADDPD: case ZYDIS_MNEMONIC_SUBPD: case ZYDIS_MNEMONIC_MULPD: case ZYDIS_MNEMONIC_DIVPD:
+            if (!dbl(d) || !dbl(r)) return -1;
+            return set(15, true), 1;
+        case ZYDIS_MNEMONIC_SQRTPD:
+            if (!dbl(r)) return -1;
+            return set(15, true), 1;
+        case ZYDIS_MNEMONIC_ADDSD: case ZYDIS_MNEMONIC_SUBSD: case ZYDIS_MNEMONIC_MULSD: case ZYDIS_MNEMONIC_DIVSD:
+        case ZYDIS_MNEMONIC_SQRTSD:
+            if (!dbl(d) || !dbl(r)) return -1;
+            return set(lanes(d) | 3, true), 1;
+        // One of the operands, chosen by a comparison.
+        case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MAXPS:
+            if (!single(d) || !single(r)) return -1;
+            return set(lanes(d) | lanes(r), false), 0;
+        case ZYDIS_MNEMONIC_MINSS: case ZYDIS_MNEMONIC_MAXSS:
+            if (!single(d) || !single(r)) return -1;
+            return set(lanes(d) | (lanes(r) & 1), false), 0;
+        case ZYDIS_MNEMONIC_MINPD: case ZYDIS_MNEMONIC_MAXPD:
+            if (!dbl(d) || !dbl(r)) return -1;
+            return set(lanes(d) | lanes(r), true), 0;
+        case ZYDIS_MNEMONIC_MINSD: case ZYDIS_MNEMONIC_MAXSD:
+            if (!dbl(d) || !dbl(r)) return -1;
+            return set(lanes(d) | (lanes(r) & 3), true), 0;
+
+        case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVUPD:
+        case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU:
+            if (d < 0) return -1;
+            return set(lanes(r), r >= 0 && s.dbl[r]), 0;
+        case ZYDIS_MNEMONIC_MOVSS:
+            if (d < 0) return -1;
+            if (r < 0) return set(0, false), 0;
+            if (!single(d) || !single(r)) return -1;
+            return set((lanes(d) & 14) | (lanes(r) & 1), false), 0;
+        case ZYDIS_MNEMONIC_MOVSD:
+            if (d < 0) return -1;  // (also the string instruction)
+            if (r < 0) return set(0, false), 0;
+            if (lanes(d) && lanes(r) && s.dbl[d] != s.dbl[r]) return -1;
+            return set((lanes(d) & 12) | (lanes(r) & 3), lanes(r) ? s.dbl[r] : s.dbl[d]), 0;
+        case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_MOVLPD:
+            if (d < 0 || r >= 0) return -1;
+            return set(lanes(d) & 12, s.dbl[d]), 0;
+        case ZYDIS_MNEMONIC_MOVHPS: case ZYDIS_MNEMONIC_MOVHPD:
+            if (d < 0 || r >= 0) return -1;
+            return set(lanes(d) & 3, s.dbl[d]), 0;
+        case ZYDIS_MNEMONIC_MOVHLPS:
+            if (d < 0 || r < 0 || (lanes(d) && lanes(r) && s.dbl[d] != s.dbl[r])) return -1;
+            return set((lanes(d) & 12) | (lanes(r) >> 2), lanes(r) ? s.dbl[r] : s.dbl[d]), 0;
+        case ZYDIS_MNEMONIC_MOVLHPS:
+            if (d < 0 || r < 0 || (lanes(d) && lanes(r) && s.dbl[d] != s.dbl[r])) return -1;
+            return set((lanes(d) & 3) | (lanes(r) & 3) << 2, lanes(r) ? s.dbl[r] : s.dbl[d]), 0;
+        case ZYDIS_MNEMONIC_SHUFPS: {
+            if (!single(d) || !single(r)) return -1;
+            uint8_t l = 0;
+            for (int k = 0; k < 4; k++) l |= ((k < 2 ? lanes(d) : lanes(r)) >> (imm >> (2 * k) & 3) & 1) << k;
+            return set(l, false), 0;
+        }
+        case ZYDIS_MNEMONIC_PSHUFD: {
+            if (!single(r)) return -1;
+            uint8_t l = 0;
+            for (int k = 0; k < 4; k++) l |= (lanes(r) >> (imm >> (2 * k) & 3) & 1) << k;
+            return set(l, false), 0;
+        }
+        case ZYDIS_MNEMONIC_UNPCKLPS: case ZYDIS_MNEMONIC_UNPCKHPS: {
+            if (!single(d) || !single(r)) return -1;
+            const int h = m == ZYDIS_MNEMONIC_UNPCKHPS ? 2 : 0;
+            const uint8_t a = lanes(d) >> h, b = lanes(r) >> h;
+            return set((a & 1) | (b & 1) << 1 | (a >> 1 & 1) << 2 | (b >> 1 & 1) << 3, false), 0;
+        }
+
+        // Conversions between float sizes pass a NaN on.
+        case ZYDIS_MNEMONIC_CVTPS2PD: {
+            if (!single(r)) return -1;
+            const uint8_t l = lanes(r);
+            return set((l & 1 ? 3 : 0) | (l & 2 ? 12 : 0), true), 0;
+        }
+        case ZYDIS_MNEMONIC_CVTPD2PS: {
+            if (!dbl(r)) return -1;
+            const uint8_t l = lanes(r);
+            return set((l & 3 ? 1 : 0) | (l & 12 ? 2 : 0), false), 0;
+        }
+        case ZYDIS_MNEMONIC_CVTSS2SD:
+            if (!single(r) || (!dbl(d) && (lanes(d) & 12))) return -1;
+            return set((lanes(d) & 12) | (lanes(r) & 1 ? 3 : 0), true), 0;
+        case ZYDIS_MNEMONIC_CVTSD2SS:
+            if (!dbl(r)) return -1;
+            if (d == r) {  // lane 1 keeps the upper half of the double
+                if (lanes(d) & 12) return -1;
+                return set(lanes(d) ? 3 : 0, false), 0;
+            }
+            if (!single(d)) return -1;
+            return set((lanes(d) & 14) | (lanes(r) & 3 ? 1 : 0), false), 0;
+        case ZYDIS_MNEMONIC_CVTSI2SS:
+            if (!single(d)) return -1;
+            return set(lanes(d) & 14, false), 0;
+        case ZYDIS_MNEMONIC_CVTSI2SD:
+            if (!dbl(d)) return -1;
+            return set(lanes(d) & 12, true), 0;
+
+        // To an integer or a comparison: all NaNs are the same.
+        case ZYDIS_MNEMONIC_CVTTSS2SI: case ZYDIS_MNEMONIC_CVTSS2SI: return reg0 && single(r) ? 0 : -1;
+        case ZYDIS_MNEMONIC_CVTTSD2SI: case ZYDIS_MNEMONIC_CVTSD2SI: return reg0 && dbl(r) ? 0 : -1;
+        case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_COMISS: return single(d) && single(r) ? 0 : -1;
+        case ZYDIS_MNEMONIC_UCOMISD: case ZYDIS_MNEMONIC_COMISD: return dbl(d) && dbl(r) ? 0 : -1;
+        case ZYDIS_MNEMONIC_CMPPS:
+            if (!single(d) || !single(r)) return -1;
+            return set(0, false), 0;
+        case ZYDIS_MNEMONIC_CMPSS:
+            if (!single(d) || !single(r)) return -1;
+            return set(lanes(d) & 14, false), 0;
+
+        // Bitwise: on values known to be right only.
+        case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_PXOR: case ZYDIS_MNEMONIC_XORPD:
+            if (d >= 0 && d == r) return set(0, false), 0;
+            [[fallthrough]];
+        case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ANDNPS: case ZYDIS_MNEMONIC_ORPS: case ZYDIS_MNEMONIC_ANDPD:
+        case ZYDIS_MNEMONIC_ANDNPD: case ZYDIS_MNEMONIC_ORPD:
+            return d < 0 || lanes(d) || lanes(r) ? -1 : 0;
+        default: return -1;
+        }
+    }
+
+    // Whether the code from `at` on writes xmm`k` whole before it reads it.
+    bool dead_from(uint32_t at, int k) const {
+        for (int left = 60; left-- > 0;) {
+            auto it = fn_.insns.find(at);
+            if (it == fn_.insns.end()) return false;
+            const Insn& i = it->second;
+            if (i.xfer != Xfer::None || !i.falls_through || fn_.falls_into.count(at + i.in.length)) return false;
+            const auto* o = i.ops;
+            bool named = false;
+            for (unsigned q = 0; q < i.in.operand_count; q++) named |= xmm_of(o[q]) == k;
+            if (named) {
+                if (i.in.operand_count_visible < 2 || xmm_of(o[0]) != k) return false;
+                const bool same = xmm_of(o[1]) == k, load = o[1].type == ZYDIS_OPERAND_TYPE_MEMORY;
+                switch (i.in.mnemonic) {
+                case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVUPD:
+                case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU: case ZYDIS_MNEMONIC_CVTPS2PD: case ZYDIS_MNEMONIC_CVTPD2PS:
+                case ZYDIS_MNEMONIC_SQRTPS: case ZYDIS_MNEMONIC_PSHUFD:
+                    return !same;
+                case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD: return load;
+                case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR: return same;
+                default: return false;
+                }
+            }
+            at += i.in.length;
+        }
+        return false;
+    }
+
+    std::string& body_;
+    const DecodedFunction& fn_;
+    [[maybe_unused]] const std::set<uint32_t>& labels_;
+    bool active_ = false, inside_ = false;
+    size_t start_ = 0;
+    int count_ = 0;
+    State state_;
+};
+
 EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Image* image,
                          const std::string& comment, const FlagAbi* abi, const RegAbi* reg_abi) {
     if (!fn.errors.empty()) die("%s: %s", cname.c_str(), fn.errors.front().c_str());
@@ -2702,11 +2982,14 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
         jumped_to.insert(fn.start);
         body += fmt("    goto L_%08x;\n", fn.start);
     }
+    NanRun nan(body, fn, jumped_to);
     for (auto& [a, i] : fn.insns) {
         if (jumped_to.count(a)) {
+            nan.flush(a);
             em.end_run();
             body += fmt("L_%08x:\n", a);
         }
+        if (pe) nan.before(i);
         body += fmt("    // %08x: %s\n    {\n", a, i.text.c_str());
         if (passes_in(i) || (returns_flags && i.in.mnemonic == ZYDIS_MNEMONIC_RET)) em.store_flags();
         em.insn_in_function(i);

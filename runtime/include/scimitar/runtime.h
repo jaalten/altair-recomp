@@ -70,6 +70,10 @@ void cpuid(Context& c);
 // Code generated with SCIMITAR_RECOMP_CHECK: a call that did not do to the
 // registers what the translator's analysis expects (each reported once).
 void abi_broken(const char* where);
+// With SCIMITAR_RECOMP_CHECK=3: a stretch of SSE code ending at `at` was run
+// unchecked and exactly. `good`: its last values were numbers, and then `same`
+// must hold. Counts, and reports each stretch that differs once.
+void nan_run_checked(uint32_t at, bool good, bool same);
 
 // The guest thread state of the calling host thread, if any (host main and the
 // threads the platform creates set it). `fatal` uses it to print a guest

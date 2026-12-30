@@ -227,6 +227,19 @@ void print_guest_backtrace(Context& c) {
     }
 }
 
+void nan_run_checked(uint32_t at, bool good, bool same) {
+    thread_local uint64_t runs = 0, nans = 0;
+    runs++, nans += !good;
+    if ((runs & (runs - 1)) == 0 && runs >= 1u << 20)
+        std::fprintf(stderr, "NAN RUNS: %llu compared on this thread, %llu with a NaN\n", (unsigned long long)runs, (unsigned long long)nans);
+    if (good && !same) {
+        static std::mutex m;
+        static std::set<uint32_t> seen;
+        std::lock_guard<std::mutex> lock(m);
+        if (seen.insert(at).second) std::fprintf(stderr, "NAN RUN DIFFERS: before %08x\n", at);
+    }
+}
+
 void abi_broken(const char* where) {
     static std::mutex lock;
     static std::set<const char*> seen;
