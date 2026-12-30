@@ -146,6 +146,10 @@ if(UNICORN_FOUND)
     add_test(NAME x87 COMMAND x87_test)
 endif()
 
+# The Windows ports' sample rate conversion (platform/win32/resample.h).
+add_executable(resample_test tests/audio/resample_test.cpp)
+add_test(NAME resample COMMAND resample_test)
+
 # The Metal backend's ARB -> MSL translator (plain C++, see docs/METAL.md).
 add_library(scimitar_arb_msl STATIC platform/src/arb_msl.cpp)
 target_include_directories(scimitar_arb_msl PUBLIC platform/include)

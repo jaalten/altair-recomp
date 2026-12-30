@@ -107,7 +107,7 @@ environment before the game starts:
 | Screen shape: fill the screen or 16:9 (original); the videos are 16:9 with bars either way | `SCIMITAR_ASPECT=16:9` |
 | (always, Mac: Metal; OpenGL only when `SCIMITAR_RENDERER` is already set, for tests) | `SCIMITAR_RENDERER=metal` |
 | Show frame rate and memory | `SCIMITAR_STATS=1` |
-| Skip intro videos (the Ubisoft logo and the disclaimer; `games/common/intro.cpp`) | `SCIMITAR_SKIP_INTRO=1` |
+| Skip intro videos (the Ubisoft logo and the disclaimer; `games/common/intro.cpp`, AC1: `games/ac1/main.cpp`) | `SCIMITAR_SKIP_INTRO=1` |
 | Text and subtitles (those the game has, where it lists them: Brotherhood's `localization.lang`, and Russian where its data has it) | `SCIMITAR_TEXT_LANGUAGE=<code>` |
 | Voices (those installed: `sounddata/Mac/sounds_<code>.pck`) | `SCIMITAR_VOICE_LANGUAGE=<code>` |
 | Button prompts in the HUD and the memories' start screens, and Brotherhood's menus: follow the controller, keyboard, Xbox, PlayStation (also with the keyboard) | `SCIMITAR_BUTTON_PROMPTS=keyboard`, `xbox`, `playstation` |

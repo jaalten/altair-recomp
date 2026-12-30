@@ -235,8 +235,8 @@ copied save folder (`HOME=...`) with `SCIMITAR_FPS_LOG=path`; the scripted
 keys follow frame numbers, so compare only runs that took the same path.
 
 Played by hand (2026-12-30): the tutorial and the start of the open world, with sound,
-a DualShock 4 and saves. Some voices of passers-by sound coarse, as if in 8 bits;
-not looked into yet.
+a DualShock 4 and saves. "Skip intro videos" in the launcher (`SCIMITAR_SKIP_INTRO=1`)
+starts at the title screen.
 
 Still to check or do: the later memories and the big cities, fixed-function and FVF draws
 (none seen yet), sRGB, the remaining Direct3D methods (each stops the run with its
@@ -306,7 +306,8 @@ XInput reads it (`platform/win32/xinput.mm`); `SCIMITAR_PAD="frame:control[:hold
 scripts one, as in the Mac ports. Menus answer the pad.
 
 Sound: DirectSound buffers are mixed (volume and pan, 16- and 8-bit PCM) into a host
-output unit at 48 kHz, which drives their play cursors; with `SCIMITAR_MUTE` a timer
+output unit at 48 kHz (converted by `platform/win32/resample.h`; most of the game's sounds are at
+24 and 32 kHz), which drives their play cursors; with `SCIMITAR_MUTE` a timer
 plays them silently.
 
 3D buffers are attenuated and panned from the listener (velocities and cones are not

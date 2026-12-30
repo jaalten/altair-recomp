@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "com.h"
+#include "resample.h"
 #include "win32.h"
 
 namespace scimitar::win32::dsound {
@@ -67,6 +68,9 @@ struct Buffer : Native {
     uint32_t flags = 0, size = 0, data = 0;
     uint32_t rate = 44100, channels = 2, bits = 16, block = 4;
     double pos = 0;  // play cursor, in frames (mixer-driven)
+    // The frames before `pos`, for the resampler: the game may have written
+    // over them already. Silence where playing starts.
+    float before[2][Resampler::kHalf] = {};
     int32_t volume = 0, pan = 0;
     uint32_t frequency = 0;
     bool is3d = false;  // DSBCAPS_CTRL3D
@@ -131,32 +135,56 @@ void mix(float* out, uint32_t n) {
         const float pr = (b->pan < 0 ? std::pow(10.0f, b->pan / 2000.0f) : 1.0f) * r3;
         const uint8_t* base = gptr(b->data);
         const uint32_t frames = b->frames();
-        for (uint32_t k = 0; k < n; k++) {
-            uint32_t f = (uint32_t)b->pos;
-            if (f >= frames) {
-                if (!b->looping) {
-                    b->playing = false;
-                    b->pos = 0;
-                    break;
-                }
-                b->pos -= frames;
-                f = (uint32_t)b->pos;
-            }
-            if (out && gain > 0) {
-                const uint8_t* p = base + f * b->block;
-                float left, right;
-                if (b->bits == 16) {
-                    left = (int16_t)(p[0] | p[1] << 8) / 32768.0f;
-                    right = b->channels > 1 ? (int16_t)(p[2] | p[3] << 8) / 32768.0f : left;
-                } else {
-                    left = (p[0] - 128) / 128.0f;
-                    right = b->channels > 1 ? (p[1] - 128) / 128.0f : left;
-                }
-                out[2 * k] += left * gain * pl;
-                out[2 * k + 1] += right * gain * pr;
-            }
-            b->pos += step;
+        if (!b->looping && b->pos >= frames) {
+            b->playing = false;
+            b->pos = 0;
+            continue;
         }
+        // The frames this call plays, after those before them and with the
+        // ones the resampler looks ahead; silence after the end.
+        constexpr uint32_t kHalf = Resampler::kHalf;
+        const uint32_t first = (uint32_t)b->pos, sides = b->channels > 1 ? 2 : 1;
+        const double frac = b->pos - first;
+        const uint32_t used = (uint32_t)(frac + n * step);  // whole frames the cursor moves
+        const uint32_t count = kHalf + used + kHalf + 1;
+        static std::vector<float> in[2];
+        for (uint32_t side = 0; side < sides; side++) {
+            std::vector<float>& x = in[side];
+            x.resize(count);
+            std::copy_n(b->before[side], kHalf, x.begin());
+            for (uint32_t k = kHalf, f = first; k < count; k++, f++) {
+                if (f >= frames && !b->looping) {
+                    x[k] = 0;
+                    continue;
+                }
+                const uint8_t* p = base + f % frames * b->block + side * b->bits / 8;
+                x[k] = b->bits == 16 ? (int16_t)(p[0] | p[1] << 8) / 32768.0f : (p[0] - 128) / 128.0f;
+            }
+            std::copy_n(x.begin() + used, kHalf, b->before[side]);
+        }
+        if (out && gain > 0) {
+            const Resampler& r = Resampler::get(step);
+            const bool as_is = step == 1 && frac == 0;
+            const float gl = gain * pl, gr = gain * pr;
+            for (uint32_t k = 0; k < n; k++) {
+                const double at = frac + k * step;
+                const uint32_t f = (uint32_t)at;
+                const float* x = &in[0][kHalf + f];
+                const float left = as_is ? *x : r.sample(x, at - f);
+                const float* y = &in[sides - 1][kHalf + f];
+                const float right = sides == 1 ? left : as_is ? *y : r.sample(y, at - f);
+                out[2 * k] += left * gl;
+                out[2 * k + 1] += right * gr;
+            }
+        }
+        b->pos = first + used + (frac + n * step - used);
+        if (b->looping) {
+            b->pos = std::fmod(b->pos, frames);
+        } else if (b->pos >= frames) {
+            b->playing = false;
+            b->pos = 0;
+        }
+        if (!b->playing) std::memset(b->before, 0, sizeof b->before);
     }
 }
 
@@ -369,6 +397,7 @@ void bf_SetCurrentPosition(Context& c) {
     Buffer* b = buf(c);
     std::lock_guard<std::mutex> l(g_mix_lock);
     b->pos = b->size ? (double)(arg(c, 1) % b->size / b->block) : 0;
+    std::memset(b->before, 0, sizeof b->before);
     ret(c, DS_OK, 2);
 }
 
