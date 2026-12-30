@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -218,6 +219,13 @@ void print_guest_backtrace(Context& c) {
         if (next <= ebp) break;
         ebp = next;
     }
+}
+
+void abi_broken(const char* where) {
+    static std::mutex lock;
+    static std::set<const char*> seen;
+    std::lock_guard<std::mutex> l(lock);
+    if (seen.insert(where).second) std::fprintf(stderr, "ABI BROKEN: %s\n", where);
 }
 
 void fatal(const char* fmt, ...) {

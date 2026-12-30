@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <tuple>
+#include <cstring>
 #include "emit.h"
 
 #include <cxxabi.h>
@@ -1691,24 +1694,29 @@ std::string demangle(const std::string& name) {
 // function, an indirect call, an import, cpuid, fatal, a return) and read again
 // after a call. Works on the finished body: c.eax... become eax..., c.xmm[N]
 // becomes xmmN. Returns the declarations to put at the top of the function.
-std::string cache_registers(std::string& body) {
+// With `abi` (PE), calls and returns copy only what the RegAbi of the function
+// at `self` and of the callee asks for.
+std::string cache_registers(std::string& body, const RegAbi* abi, uint32_t self) {
     static const char* kGpr[] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
     auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
         for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + to.size()))
             s.replace(p, from.size(), to);
     };
     std::vector<std::pair<std::string, std::string>> used;  // local, Context field
-    for (const char* r : kGpr) {
+    std::vector<uint32_t> bits;                             // of each in a RegAbi mask
+    for (const char* const& r : kGpr) {
         const std::string field = std::string("c.") + r;
         if (body.find(field) == std::string::npos) continue;
         replace_all(body, field, r);
         used.emplace_back(r, field);
+        bits.push_back(1u << (&r - kGpr));
     }
     for (int k = 0; k < 8; k++) {
         const std::string field = fmt("c.xmm[%d]", k), local = fmt("xmm%d", k);
         if (body.find(field) == std::string::npos) continue;
         replace_all(body, field, local);
         used.emplace_back(local, field);
+        bits.push_back(0x100u << k);
     }
     if (used.empty()) return "";
     std::string out_sync, in_sync, decl;
@@ -1717,6 +1725,37 @@ std::string cache_registers(std::string& body) {
         in_sync += local + " = " + field + "; ";
         decl += fmt("    auto %s = %s;\n", local.c_str(), field.c_str());
     }
+    const RegAbi::Info* me = abi && abi->at(self).known ? &abi->at(self) : nullptr;
+    const bool check = me && abi->check, junk_mode = check && abi->check == 1, claims = check && abi->check == 2;
+    // Copies of the registers in `regs` to (or from) the Context; when checking,
+    // those in `junk` are overwritten instead.
+    auto to_context = [&](uint32_t regs, uint32_t junk = 0) {
+        std::string s;
+        for (size_t k = 0; k < used.size(); k++)
+            if (bits[k] & regs & me->written) s += used[k].second + " = " + used[k].first + "; ";
+            else if (junk_mode && (bits[k] & junk & me->written))
+                s += used[k].second + (bits[k] & 0xff ? " = 0xbad00bad; " : " = sse::from64(0xbad00badbad00badull); ");
+        return s;
+    };
+    auto from_context = [&](uint32_t regs) {
+        std::string s;
+        for (size_t k = 0; k < used.size(); k++)
+            if (bits[k] & regs) s += used[k].first + " = " + used[k].second + "; ";
+        return s;
+    };
+    constexpr uint32_t kScratchRegs = 7, kEsp = 16, kSavedRegs = 0xe8, kXmm = 0xff00;
+    auto unchanged = [&](uint32_t regs, const std::string& site) {
+        std::string s;
+        if (check)
+            for (size_t k = 0; k < used.size(); k++)
+                if (bits[k] & regs) s += fmt("if (%s != %s) abi_broken(\"%s %s\"); ", used[k].second.c_str(), used[k].first.c_str(),
+                                             site.c_str(), used[k].first.c_str());
+        return s;
+    };
+    // A register this function wrote and restored but does not write back.
+    auto unsaid = [&](uint32_t stored, const std::string& site) {
+        return claims ? unchanged(kSavedRegs & me->keeps & me->written & ~stored, site) : std::string();
+    };
     // Rewrite line by line: calls get a sync on both sides, returns and fatal
     // calls one before.
     std::string out;
@@ -1733,12 +1772,51 @@ std::string cache_registers(std::string& body) {
         const bool is_call = (code.rfind("f_", 0) == 0 && code.size() > 6 && code.compare(code.size() - 4, 4, "(c);") == 0) ||
                              (code.rfind("imp_", 0) == 0 && code.compare(code.size() - 4, 4, "(c);") == 0) ||
                              code == "call_indirect(c, t);" || code == "cpuid(c);";
-        if (is_call) {
+        if (me && is_call) {
+            const bool tail = body.compare(pos, body.find('\n', pos) - pos, pad + "return;") == 0;
+            const uint32_t back = me->out & me->dirty;  // what our caller reads after us
+            const bool direct = code.rfind("f_", 0) == 0;
+            const std::string site = fmt("%08x: %s", self, code.c_str());
+            if (direct) {
+                const uint32_t t = (uint32_t)std::stoul(code.substr(2, 8), nullptr, 16);
+                const RegAbi::Info& g = abi->at(t);
+                const uint32_t out_regs = g.in | (tail ? back | (junk_mode ? me->keeps : 0) : 0);
+                if (tail) out += pad + unsaid(out_regs, site + " tail") + "\n";
+                out += pad + to_context(out_regs, 0xffff) + "\n" + line + "\n";
+                if (!tail) {
+                    uint32_t load = g.changes & ~kEsp;
+                    if (g.balanced) {
+                        if (check) out += pad + fmt("if (c.esp != esp + %du) abi_broken(\"%s esp\");\n", 4 + g.pops, site.c_str());
+                        out += pad + fmt("esp += %d; ", 4 + g.pops);
+                    } else {
+                        load |= kEsp;
+                        out += pad;
+                    }
+                    out += unchanged(kSavedRegs & ~g.changes & (g.in | ~me->written), site) + from_context(load) + "\n";
+                }
+            } else if (code == "cpuid(c);") {
+                out += pad + to_context(0xf) + "\n" + line + "\n" + pad + from_context(0xf) + "\n";
+            } else if (code.rfind("imp_", 0) == 0) {
+                out += pad + to_context(0xff | (tail ? back : 0), 0xffff) + "\n" + line + "\n";
+                if (!tail) out += pad + unchanged(kSavedRegs, site) + from_context(kScratchRegs | kEsp) + "\n";
+            } else {
+                out += pad + to_context(tail ? 0xffff : 0xff, 0xffff) + "\n" + line + "\n";
+                if (!tail) out += pad + unchanged(kSavedRegs, site) + from_context(kScratchRegs | kEsp | (junk_mode ? kXmm : 0)) + "\n";
+            }
+            if (tail) out += pad + "return;\n", pos = body.find('\n', pos) + 1;
+        } else if (me && code == "return;") {
+            out += pad + unsaid(me->out & me->dirty, fmt("%08x: return", self)) + "\n";
+            out += pad + to_context((me->out & me->dirty) | (junk_mode ? me->keeps : 0), 0xffff) + "\n" + line + "\n";
+        } else if (is_call) {
             out += pad + out_sync + "\n" + line + "\n" + pad + in_sync + "\n";
         } else if (code == "return;") {
             out += pad + out_sync + "\n" + line + "\n";
         } else if (code.rfind("default: ", 0) == 0 && code.find("fatal(") != std::string::npos) {
             out += pad + "default: " + out_sync + code.substr(9) + "\n";  // inside the switch
+        } else if (code.rfind("if (", 0) == 0 && code.find(") fatal(") != std::string::npos) {
+            // The registers for the report, only when it is made: fatal does not return.
+            const size_t f = code.find(") fatal(") + 2;
+            out += pad + code.substr(0, f) + "{ " + out_sync + code.substr(f) + " }\n";
         } else if (code.find("fatal(") != std::string::npos) {
             out += pad + out_sync + "\n" + line + "\n";
         } else {
@@ -1803,8 +1881,512 @@ FlagFacts flag_facts(DecodedFunction& fn, const FlagAbi& abi) {
     return facts;
 }
 
+
+// ---- registers across calls (PE) ----
+
+namespace {
+
+constexpr uint32_t kGprMask = 0xff, kXmmMask = 0xff00, kAllRegs = 0xffff;
+enum : uint32_t { rEAX = 1, rECX = 2, rEDX = 4, rEBX = 8, rESP = 16, rEBP = 32, rESI = 64, rEDI = 128 };
+constexpr uint32_t kSaved = rEBX | rEBP | rESI | rEDI;     // callee-saved in every x86 convention
+constexpr uint32_t kScratch = rEAX | rECX | rEDX;
+const char* const kRegField[16] = {"c.eax", "c.ecx", "c.edx", "c.ebx", "c.esp", "c.ebp", "c.esi", "c.edi",
+                                   "c.xmm[0]", "c.xmm[1]", "c.xmm[2]", "c.xmm[3]",
+                                   "c.xmm[4]", "c.xmm[5]", "c.xmm[6]", "c.xmm[7]"};
+
+struct RegUse { uint32_t use = 0, def = 0, may = 0; };
+
+// The registers the emitted code of one instruction reads and writes, from its
+// text: `c.REG = ...;` as a statement of its own writes, any other mention may
+// do both.
+RegUse text_registers(const std::string& code) {
+    RegUse u;
+    const bool cond = code.find("if ") != std::string::npos || code.find("while ") != std::string::npos ||
+                      code.find("for ") != std::string::npos || code.find("switch ") != std::string::npos;
+    auto mentions = [](const std::string& s, size_t from) {
+        uint32_t m = 0;
+        for (size_t p = s.find("c.", from); p != std::string::npos; p = s.find("c.", p + 2)) {
+            if (p && (std::isalnum((unsigned char)s[p - 1]) || s[p - 1] == '_')) continue;
+            for (int r = 0; r < 16; r++)
+                if (s.compare(p, std::strlen(kRegField[r]), kRegField[r]) == 0) m |= 1u << r;
+        }
+        return m;
+    };
+    size_t pos = 0;
+    while (pos < code.size()) {
+        size_t end = code.find('\n', pos);
+        if (end == std::string::npos) end = code.size();
+        const size_t b = code.find_first_not_of(' ', pos);
+        if (b != std::string::npos && b < end) {
+            const std::string l = code.substr(b, end - b);
+            int w = -1;
+            for (int r = 0; r < 16; r++) {
+                const size_t n = std::strlen(kRegField[r]);
+                if (l.compare(0, n, kRegField[r]) == 0 && l.compare(n, 3, " = ") == 0) w = r;
+            }
+            if (w >= 0 && l.find(';') == l.size() - 1) {
+                u.use |= mentions(l, std::strlen(kRegField[w])) & ~u.def;
+                if (cond) u.may |= 1u << w;
+                else u.def |= 1u << w;
+            } else if (const uint32_t m = mentions(l, 0)) {
+                u.use |= m & ~u.def;
+                // Only an assignment, an increment or sse::set* on it writes.
+                for (int r = 0; r < 16; r++) {
+                    if (!(m >> r & 1)) continue;
+                    const std::string f = kRegField[r];
+                    bool wr = false;
+                    for (size_t p = l.find(f); p != std::string::npos; p = l.find(f, p + 1)) {
+                        const size_t q = p + f.size();
+                        if (l.compare(q, 3, " = ") == 0 || l.compare(q, 2, "++") == 0 || l.compare(q, 2, "--") == 0 ||
+                            l.compare(q, 4, " += ") == 0 || l.compare(q, 4, " -= ") == 0)
+                            wr = true;
+                        const size_t s = l.rfind("sse::set", p);
+                        if (s != std::string::npos && l.find('(', s) + 1 == p) wr = true;
+                    }
+                    if (wr) u.may |= 1u << r;
+                }
+            }
+        }
+        pos = end + 1;
+    }
+    u.may &= ~u.def;
+    return u;
+}
+
+struct RegNode {
+    enum Kind : uint8_t { Plain, Call, Import, Indirect, Ret, Tail, TailIndirect };
+    RegUse r;
+    Kind kind = Plain;
+    int32_t fall = -1, jump = -1;
+    uint32_t target = 0;               // Call, Tail (CondTailCall also falls through)
+    std::vector<int32_t> cases;
+    std::vector<uint32_t> leaves;      // functions it runs into or its table names
+};
+struct RegFunc {
+    std::vector<RegNode> nodes;        // in address order
+    int32_t entry = 0;
+    uint32_t written = 0;
+    uint32_t direct = 0;  // written in the Context itself (cpuid)
+    bool known = false;
+};
+
+// Whether a function gives the callee-saved registers back unchanged and
+// returns with the stack as the convention says, by following pushes, pops and
+// the frame pointer.
+struct StackState {
+    // From the bottom: a saved register (its mask), or a run of other words;
+    // Unknown stands for a call that popped an unknown number of words.
+    enum : int { Unknown = -1 };
+    struct Item { int tag; int n; bool operator==(const Item&) const = default; };
+    std::vector<Item> st, frame;
+    bool framed = false, lost = false;
+    uint32_t same = kSaved;  // registers that hold the caller's value
+    bool operator==(const StackState&) const = default;
+
+    void push(int tag, int n = 1) {
+        if (!tag && !st.empty() && !st.back().tag) st.back().n += n;
+        else st.push_back({tag, n});
+    }
+    int pop() {  // the tag of the word on top, 0 for another; -2: past the entry
+        if (st.empty()) return -2;
+        if (st.back().tag == Unknown) {
+            size_t k = st.size();
+            while (k && st[k - 1].tag <= 0) k--;
+            return k ? -3 : 0;  // the caller decides whether it is the saved one
+        }
+        const int t = st.back().tag;
+        if (--st.back().n == 0) st.pop_back();
+        return t;
+    }
+    bool drop(int words) {
+        while (words > 0) {
+            if (st.empty()) return false;
+            if (st.back().tag == Unknown) return true;
+            const int k = std::min(words, st.back().n);
+            st.back().n -= k, words -= k;
+            if (!st.back().n) st.pop_back();
+        }
+        return true;
+    }
+    void merge(const StackState& o) {
+        same &= o.same;
+        if (framed != o.framed || !(frame == o.frame)) framed = false, frame.clear();
+        lost |= o.lost;
+        if (lost || st == o.st) return;
+        std::vector<Item> a, b;
+        for (const Item& i : st) if (i.tag > 0) a.push_back(i);
+        for (const Item& i : o.st) if (i.tag > 0) b.push_back(i);
+        if (!(a == b)) { lost = true; return; }
+        st = {{Unknown, 1}};
+        for (const Item& i : a) st.push_back(i), st.push_back({Unknown, 1});
+    }
+};
+
+uint32_t reg_bit(ZydisRegister r) {
+    const ZydisRegister f = ZydisRegisterGetLargestEnclosing(kMode, r);
+    if (f < ZYDIS_REGISTER_EAX || f > ZYDIS_REGISTER_EDI) return 0;
+    return 1u << (f - ZYDIS_REGISTER_EAX);
+}
+
+}  // namespace
+
+void RegAbi::analyse(const Image& image, const std::set<uint32_t>& overridden, const FlagAbi& flags) {
+    std::map<uint32_t, RegFunc> fs;
+    std::map<uint32_t, std::set<uint32_t>> users;
+    for (const Function& f : image.functions()) f_[f.addr];  // defaults: everything
+    auto info = [&](uint32_t a) -> Info& { return f_[a]; };
+
+    // The stack walk: false when `a` broke a promise it made before.
+    auto walk = [&](DecodedFunction& fn, uint32_t a) {
+        std::map<uint32_t, std::pair<StackState, int>> seen;
+        std::vector<uint32_t> work{fn.start};
+        seen[fn.start] = {StackState{}, 0};
+        uint32_t saved = kSaved;
+        bool balanced = true;
+        int pops = -1;
+        auto leave = [&](const StackState& s, int n, uint32_t keeps, bool bal) {
+            if ((saved & s.same & keeps) != saved && why_[a].empty()) why_[a] = fmt("leave same %02x keeps %02x", s.same, keeps);
+            saved &= s.same & keeps;
+            bool clean = !s.lost;
+            for (const auto& i : s.st) clean &= i.tag == StackState::Unknown || (i.tag == 0 && s.st.back().tag == StackState::Unknown);
+            if (!clean || !bal) balanced = false;
+            if (pops >= 0 && pops != n) balanced = false;
+            pops = n;
+        };
+        while (!work.empty()) {
+            const uint32_t at = work.back();
+            work.pop_back();
+            auto& [entry, visits] = seen[at];
+            if (++visits > 24) why_[a] = fmt("too many visits at %08x", at);
+            if (visits > 24) return std::tuple<uint32_t, bool, int>{0, false, 0};
+            StackState s = entry;
+            const Insn& i = fn.insns.at(at);
+            const auto m = i.in.mnemonic;
+            const auto* o = i.ops;
+            const uint32_t next = at + i.in.length;
+            const bool imm1 = i.in.operand_count_visible > 1 && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+            const bool esp0 = i.in.operand_count_visible > 0 && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                              o[0].reg.value == ZYDIS_REGISTER_ESP;
+            auto clobber = [&](uint32_t r) {
+                if (r & rESP && !s.lost) why_[a] = fmt("esp lost at %08x %s", at, i.text.c_str());
+                s.same &= ~r;
+                if (r & rEBP) s.framed = false, s.frame.clear();
+                if (r & rESP) s.lost = true, s.st.clear();
+            };
+            auto call = [&](uint32_t t) {
+                const Info& g = info(t);
+                clobber(kSaved & ~g.keeps);
+                if (g.balanced) { if (!s.lost && !s.drop(g.pops / 4)) clobber(rESP); }
+                else s.st.push_back({StackState::Unknown, 1});
+            };
+            bool done = false;
+            if (i.xfer == Xfer::Call) call(i.target), done = true;
+            else if (i.xfer == Xfer::CallImport || i.xfer == Xfer::CallIndirect)
+                s.st.push_back({StackState::Unknown, 1}), done = true;
+            else if (i.xfer == Xfer::CallNext) s.push(0), done = true;
+            else if (m == ZYDIS_MNEMONIC_RET) {
+                leave(s, i.in.operand_count_visible ? (int)o[0].imm.value.u : 0, kSaved, true);
+                done = true;
+            } else if (i.xfer == Xfer::TailCall) {
+                const Info& g = info(i.target);
+                leave(s, g.pops, g.keeps, g.balanced), done = true;
+            } else if (i.xfer == Xfer::TailImport || i.xfer == Xfer::JumpIndirect) {
+                leave(s, 0, kSaved, false), done = true;
+            } else if (m == ZYDIS_MNEMONIC_PUSH && i.in.operand_width == 32) {
+                const uint32_t r = o[0].type == ZYDIS_OPERAND_TYPE_REGISTER ? reg_bit(o[0].reg.value) : 0;
+                if (!s.lost) s.push(r & s.same);
+                done = true;
+            } else if (m == ZYDIS_MNEMONIC_POP && o[0].size == 32 && !esp0) {
+                const uint32_t r = o[0].type == ZYDIS_OPERAND_TYPE_REGISTER ? reg_bit(o[0].reg.value) : 0;
+                int t = s.lost ? 0 : s.pop();
+                if (t == -2) clobber(rESP), t = 0;
+                if (t == -3) {
+                    size_t k = s.st.size();
+                    while (k && s.st[k - 1].tag <= 0) k--;
+                    if ((uint32_t)s.st[k - 1].tag == r) t = (int)r, s.st.resize(k - 1);
+                    else t = 0;
+                }
+                clobber(r);
+                if (r && (uint32_t)t == r) s.same |= r;
+                done = true;
+            } else if ((m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_ADD) && esp0 && imm1) {
+                const int32_t v = (int32_t)o[1].imm.value.s * (m == ZYDIS_MNEMONIC_SUB ? 1 : -1);
+                if (v % 4) clobber(rESP);
+                else if (v > 0) { if (!s.lost) s.push(0, v / 4); }
+                else if (!s.lost && !s.drop(-v / 4)) clobber(rESP);
+                done = true;
+            } else if (m == ZYDIS_MNEMONIC_LEA && esp0 && o[1].mem.base == ZYDIS_REGISTER_ESP &&
+                       o[1].mem.index == ZYDIS_REGISTER_NONE) {
+                const int32_t v = -(int32_t)o[1].mem.disp.value;
+                if (v % 4) clobber(rESP);
+                else if (v > 0) { if (!s.lost) s.push(0, v / 4); }
+                else if (!s.lost && !s.drop(-v / 4)) clobber(rESP);
+                done = true;
+            } else if (m == ZYDIS_MNEMONIC_AND && esp0) {
+                if (!s.lost) s.st.push_back({StackState::Unknown, 1});
+                done = true;
+            } else if (m == ZYDIS_MNEMONIC_MOV && esp0 && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       o[1].reg.value == ZYDIS_REGISTER_EBP && s.framed) {
+                s.st = s.frame, s.lost = false, done = true;
+            } else if (m == ZYDIS_MNEMONIC_MOV && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       o[0].reg.value == ZYDIS_REGISTER_EBP && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       o[1].reg.value == ZYDIS_REGISTER_ESP && !s.lost) {
+                clobber(rEBP), s.framed = true, s.frame = s.st, done = true;
+            } else if (m == ZYDIS_MNEMONIC_LEAVE && s.framed) {
+                s.st = s.frame, s.lost = false;
+                const int t = s.pop();
+                clobber(rEBP);
+                if (t == (int)rEBP) s.same |= rEBP;
+                if (t == -2) clobber(rESP);
+                done = true;
+            }
+            if (!done)
+                for (unsigned k = 0; k < i.in.operand_count; k++)
+                    if (o[k].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (o[k].actions & (ZYDIS_OPERAND_ACTION_WRITE | ZYDIS_OPERAND_ACTION_CONDWRITE)))
+                        clobber(reg_bit(o[k].reg.value));
+            auto to = [&](uint32_t t) {
+                if (!fn.insns.count(t)) return;
+                auto [it, fresh] = seen.try_emplace(t, s, 0);
+                if (!fresh) {
+                    StackState j = it->second.first;
+                    j.merge(s);
+                    if (j == it->second.first) return;
+                    it->second.first = j;
+                }
+                work.push_back(t);
+            };
+            auto leave_to = [&](uint32_t t) {
+                const Info& g = info(t);
+                leave(s, g.pops, g.keeps, g.balanced);
+            };
+            if (i.falls_through) {
+                if (fn.falls_into.count(next)) leave_to(next);
+                else to(next);
+            }
+            if (i.xfer == Xfer::Jump || i.xfer == Xfer::CondJump) to(i.target);
+            if (i.xfer == Xfer::CondTailCall) leave_to(i.target);
+            for (uint32_t t : i.cases) {
+                if (fn.insns.count(t)) to(t);
+                else leave_to(t);
+            }
+        }
+        return std::tuple<uint32_t, bool, int>{saved, balanced && pops >= 0, std::max(pops, 0)};
+    };
+
+    std::set<uint32_t> wanted_whole;  // called by functions without an analysis
+
+    // Every function's instructions as register masks, and optimistic promises.
+    for (const Function& f : image.functions()) {
+        if (overridden.count(f.addr)) continue;
+        DecodedFunction fn = decode_image_function(image, f);
+        auto unanalysed = [&] {
+            for (const auto& [a, i] : fn.insns) {
+                if (i.xfer == Xfer::Call || i.xfer == Xfer::TailCall || i.xfer == Xfer::CondTailCall) wanted_whole.insert(i.target);
+                for (uint32_t t : i.cases) wanted_whole.insert(t);
+                if (i.falls_through && fn.falls_into.count(a + i.in.length)) wanted_whole.insert(a + i.in.length);
+            }
+        };
+        if (!fn.errors.empty() || !fn.insns.count(fn.start)) { unanalysed(); continue; }
+        RegFunc rf;
+        std::map<uint32_t, int32_t> index;
+        for (const auto& [a, i] : fn.insns) index.emplace(a, (int32_t)index.size());
+        rf.entry = index.at(fn.start);
+        rf.nodes.reserve(fn.insns.size());
+        EmitResult res;
+        std::string code;
+        Emitter em(&code, &image, &res, &fn, &flags);
+        bool ok = true;
+        for (const auto& [a, i] : fn.insns) {
+            RegNode n;
+            code.clear();
+            try {
+                em.insn(i);
+            } catch (const EmitError&) {
+                ok = false;
+                break;
+            }
+            n.r = text_registers(code);
+            const bool zeroes = (i.in.mnemonic == ZYDIS_MNEMONIC_XOR || i.in.mnemonic == ZYDIS_MNEMONIC_SUB ||
+                                 i.in.mnemonic == ZYDIS_MNEMONIC_XORPS || i.in.mnemonic == ZYDIS_MNEMONIC_PXOR ||
+                                 i.in.mnemonic == ZYDIS_MNEMONIC_XORPD) &&
+                                i.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && i.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                i.ops[0].reg.value == i.ops[1].reg.value && i.ops[0].size >= 32;
+            if (zeroes) n.r.use = 0;
+            const uint32_t next = a + i.in.length;
+            auto at = [&](uint32_t t) { auto it = index.find(t); return it == index.end() ? -1 : it->second; };
+            if (i.falls_through) {
+                n.fall = at(next);
+                if (fn.falls_into.count(next)) n.leaves.push_back(next);
+            }
+            switch (i.xfer) {
+            case Xfer::Call: n.kind = RegNode::Call, n.target = i.target; break;
+            case Xfer::CallImport: n.kind = RegNode::Import; break;
+            case Xfer::CallIndirect: n.kind = RegNode::Indirect; break;
+            case Xfer::Ret: n.kind = RegNode::Ret; break;
+            case Xfer::TailCall: n.kind = RegNode::Tail, n.leaves.push_back(i.target); break;
+            case Xfer::CondTailCall: n.leaves.push_back(i.target); break;
+            case Xfer::TailImport: case Xfer::JumpIndirect: n.kind = RegNode::TailIndirect; break;
+            case Xfer::Jump: case Xfer::CondJump: n.jump = at(i.target); break;
+            case Xfer::JumpTable:
+                for (uint32_t t : i.cases) {
+                    if (at(t) >= 0) n.cases.push_back(at(t));
+                    else n.leaves.push_back(t);
+                }
+                break;
+            default: break;
+            }
+            // `cpuid(c)` works on the Context.
+            if (i.in.mnemonic == ZYDIS_MNEMONIC_CPUID) n.r.use |= rEAX | rECX, n.r.def |= kScratch | rEBX, rf.direct |= kScratch | rEBX;
+            rf.written |= n.r.def | n.r.may;
+            if (n.kind == RegNode::Call) users[n.target].insert(f.addr);
+            for (uint32_t t : n.leaves) users[t].insert(f.addr);
+            rf.nodes.push_back(std::move(n));
+        }
+        if (!ok) { unanalysed(); continue; }
+        rf.known = true;
+        fs.emplace(f.addr, std::move(rf));
+        Info& g = info(f.addr);
+        g.keeps = kSaved, g.balanced = true, g.known = true;
+        for (const auto& [a, i] : fn.insns)
+            if (i.in.mnemonic == ZYDIS_MNEMONIC_RET) {
+                g.pops = i.in.operand_count_visible ? (int)i.ops[0].imm.value.u : 0;
+                break;
+            }
+    }
+
+    // Promises that do not hold are withdrawn until the rest agree.
+    std::set<uint32_t> todo;
+    for (const auto& [a, rf] : fs) todo.insert(a);
+    std::map<uint32_t, int> tries;
+    while (!todo.empty()) {
+        const uint32_t a = *todo.begin();
+        todo.erase(todo.begin());
+        const Function* f = image.function_at(a);
+        DecodedFunction fn = decode_image_function(image, *f);
+        const auto [keeps, balanced, pops] = walk(fn, a);
+        Info& g = info(a);
+        const Info was = g;
+        g.keeps &= keeps;
+        if (++tries[a] > 8) g.balanced = false;
+        else g.balanced = g.balanced && balanced, g.pops = pops;
+        if (!g.balanced) g.pops = 0;
+        if (g.keeps != was.keeps || g.balanced != was.balanced || g.pops != was.pops)
+            for (uint32_t u : users[a])
+                if (fs.count(u)) todo.insert(u);
+    }
+
+    // What each function may change for its callers.
+    for (const auto& [a, rf] : fs) info(a).changes = rf.written & ~info(a).keeps, todo.insert(a);
+    while (!todo.empty()) {
+        const uint32_t a = *todo.begin();
+        todo.erase(todo.begin());
+        Info& g = info(a);
+        uint32_t m = g.changes;
+        for (const RegNode& n : fs.at(a).nodes) {
+            if (n.kind == RegNode::Call) m |= info(n.target).changes;
+            for (uint32_t t : n.leaves) m |= info(t).changes;
+            if (n.kind == RegNode::Indirect || n.kind == RegNode::TailIndirect) m |= kScratch | rESP | kXmmMask;
+            if (n.kind == RegNode::Import) m |= kScratch | rESP;
+        }
+        m &= ~g.keeps;
+        if (m != g.changes) {
+            g.changes = m;
+            for (uint32_t u : users[a])
+                if (fs.count(u)) todo.insert(u);
+        }
+    }
+
+    // What each function reads of the Context, what it leaves changed there,
+    // and what its callers read there after it.
+    for (auto& [a, rf] : fs) {
+        Info& g = info(a);
+        g.in = rESP, g.dirty = 0;
+        g.out = wanted_whole.count(a) ? 0xffff : rEAX | rEDX | rESP | kSaved;
+        g.written = rf.written;
+        todo.insert(a);
+    }
+    std::vector<uint32_t> live;
+    while (!todo.empty()) {
+        const uint32_t a = *todo.begin();
+        todo.erase(todo.begin());
+        RegFunc& rf = fs.at(a);
+        Info& g = info(a);
+        uint32_t dirty = g.dirty | rf.direct | (rf.written & ~g.keeps);
+        for (const RegNode& n : rf.nodes) {
+            if (n.kind == RegNode::Call) dirty |= info(n.target).dirty | (info(n.target).in & rf.written);
+            for (uint32_t t : n.leaves) dirty |= info(t).dirty | (info(t).in & rf.written);
+            if (n.kind == RegNode::Indirect || n.kind == RegNode::Import)
+                dirty |= kScratch | rESP | (rf.written & kGprMask) | (n.kind == RegNode::Indirect ? kXmmMask : 0);
+            if (n.kind == RegNode::TailIndirect) dirty |= kScratch | rESP | kXmmMask | rf.written;
+        }
+        const size_t count = rf.nodes.size();
+        live.assign(count, 0);
+        auto out_of = [&](const RegNode& n) {
+            uint32_t l = 0;
+            if (n.fall >= 0) l |= live[(size_t)n.fall];
+            if (n.jump >= 0) l |= live[(size_t)n.jump];
+            for (int32_t t : n.cases) l |= live[(size_t)t];
+            for (uint32_t t : n.leaves) l |= info(t).in | (g.out & dirty & ~info(t).changes);
+            return l;
+        };
+        auto before = [&](const RegNode& n, uint32_t l) {
+            switch (n.kind) {
+            case RegNode::Call: l = (l & ~info(n.target).changes) | info(n.target).in; break;
+            case RegNode::Import: l = (l & ~kScratch) | kGprMask; break;
+            case RegNode::Indirect: l = (l & ~(kScratch | kXmmMask)) | kGprMask; break;
+            case RegNode::Ret: l = g.out & dirty; break;
+            case RegNode::TailIndirect: l = kGprMask | (g.out & rf.written); break;
+            default: break;
+            }
+            return (l & ~n.r.def) | n.r.use;
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t k = count; k-- > 0;) {
+                const uint32_t l = before(rf.nodes[k], out_of(rf.nodes[k]));
+                if (l != live[k]) live[k] = l, changed = true;
+            }
+        }
+        const uint32_t in = g.in | live[(size_t)rf.entry];
+        if (in != g.in || dirty != g.dirty) {
+            g.in = in, g.dirty = dirty;
+            for (uint32_t u : users[a])
+                if (fs.count(u)) todo.insert(u);
+        }
+        auto wants = [&](uint32_t t, uint32_t regs) {
+            Info& h = info(t);
+            if ((h.out | regs) == h.out) return;
+            h.out |= regs;
+            if (fs.count(t)) todo.insert(t);
+        };
+        for (const RegNode& n : rf.nodes) {
+            if (n.kind == RegNode::Call) {
+                const Info& h = info(n.target);
+                wants(n.target, out_of(n) & (h.changes | (h.dirty & ~rf.written)));
+            }
+            for (uint32_t t : n.leaves) wants(t, g.out & info(t).dirty);
+        }
+    }
+
+    if (const char* dbg = std::getenv("SCIMITAR_REGABI_DEBUG")) {
+        std::FILE* f = std::fopen(dbg, "w");
+        for (const auto& [a, g] : f_)
+            std::fprintf(f, "%08x known %d inner %d soft %d keeps %02x bal %d pops %d in %04x changes %04x dirty %04x out %04x written %04x why %s\n", a, g.known,
+                         image.inner_start(a), image.soft_start(a), g.keeps, g.balanced, g.pops, g.in, g.changes, g.dirty, g.out, g.written, why_[a].c_str());
+        std::fclose(f);
+    }
+    size_t keeps_all = 0, bal = 0, xmm_in = 0, xmm_out = 0;
+    for (const auto& [a, rf] : fs) {
+        const Info& g = info(a);
+        keeps_all += g.keeps == kSaved, bal += g.balanced, xmm_in += (g.in & kXmmMask) != 0, xmm_out += (g.out & kXmmMask & g.dirty) != 0;
+    }
+    std::fprintf(stderr, "registers across calls: of %zu functions %zu keep the saved registers, %zu return the stack as expected, "
+                         "%zu read vector registers of their caller, %zu return them\n", fs.size(), keeps_all, bal, xmm_in, xmm_out);
+}
+
 EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Image* image,
-                         const std::string& comment, const FlagAbi* abi) {
+                         const std::string& comment, const FlagAbi* abi, const RegAbi* reg_abi) {
     if (!fn.errors.empty()) die("%s: %s", cname.c_str(), fn.errors.front().c_str());
     const bool pe = image && image->is_pe();
     const bool returns_flags = pe && abi && abi->out.count(fn.start);
@@ -1896,7 +2478,7 @@ EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Im
         }
     }
 
-    const std::string regs = cache_registers(body);
+    const std::string regs = cache_registers(body, pe ? reg_abi : nullptr, fn.start);
 
     std::string& out = res.code;
     if (!comment.empty()) out += "// " + comment + "\n";

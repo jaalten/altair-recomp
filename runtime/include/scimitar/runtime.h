@@ -67,6 +67,9 @@ uint64_t rdtsc();
 void cpuid(Context& c);
 
 [[noreturn]] void fatal(const char* fmt, ...);
+// Code generated with SCIMITAR_RECOMP_CHECK: a call that did not do to the
+// registers what the translator's analysis expects (each reported once).
+void abi_broken(const char* where);
 
 // The guest thread state of the calling host thread, if any (host main and the
 // threads the platform creates set it). `fatal` uses it to print a guest

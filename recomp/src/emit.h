@@ -48,10 +48,45 @@ struct FlagFacts {
 };
 FlagFacts flag_facts(DecodedFunction& fn, const FlagAbi& abi);
 
+// Which registers cross calls (PE), as masks: bit 0-7 eax ecx edx ebx esp ebp esi
+// edi, bit 8-15 xmm0-7. Generated functions keep the guest registers in locals;
+// around a direct call only those the callee reads go to the Context, and only
+// those it changes come back. What a function keeps (the callee-saved ones it
+// pushes and pops) and how far it moves the stack is found by following its
+// stack; calls through pointers and imports follow the calling convention,
+// which passes nothing in vector registers.
+class RegAbi {
+public:
+    struct Info {
+        uint32_t in = 0xffff;       // read from the Context, by it or what it calls
+        uint32_t changes = 0xffff;  // may differ after it
+        uint32_t dirty = 0xffff;    // may be overwritten in the Context on the way
+        uint32_t out = 0xffff;      // must be right in the Context when it returns
+        uint32_t written = 0xffff;  // assigned by its own code
+        uint32_t keeps = 0;         // callee-saved registers it is known to keep
+        int pops = 0;               // argument bytes it pops, if `balanced`
+        bool balanced = false, known = false;
+    };
+    void analyse(const Image& image, const std::set<uint32_t>& overridden, const FlagAbi& flags);
+    const Info& at(uint32_t f) const {
+        static const Info all;
+        auto it = f_.find(f);
+        return it == f_.end() ? all : it->second;
+    }
+    // Generated code tests the analysis as it runs: registers it calls unused
+    // hold junk, and kept ones are compared after each call.
+    int check = 0;  // generate self-checking code: 1 junk in what callees should not read, 2 verify what is not written back
+
+private:
+    std::map<uint32_t, Info> f_;
+    std::map<uint32_t, std::string> why_;
+};
+
 // Translates `fn` into `void cname(scimitar::Context& c)`. `image` resolves calls
 // and import stubs; it may be null for self-contained code. Throws EmitError
 // for code it cannot translate.
 EmitResult emit_function(DecodedFunction& fn, const std::string& cname, const Image* image,
-                         const std::string& comment, const FlagAbi* abi = nullptr);
+                         const std::string& comment, const FlagAbi* abi = nullptr,
+                         const RegAbi* regs = nullptr);
 
 }  // namespace recomp

@@ -137,6 +137,12 @@ static int image_mode(const std::string& path, std::vector<std::string> roots,
                      abi.in.size(), abi.out.size());
     }
 
+    RegAbi regs;
+    if (image.is_pe()) {
+        if (const char* v = std::getenv("SCIMITAR_RECOMP_CHECK")) regs.check = std::atoi(v);
+        regs.analyse(image, overridden, abi);
+    }
+
     while (!work.empty()) {
         const uint32_t a = work.back();
         work.pop_back();
@@ -148,7 +154,7 @@ static int image_mode(const std::string& path, std::vector<std::string> roots,
         insns += fn.insns.size();
         EmitResult r;
         try {
-            r = emit_function(fn, func_symbol(a), &image, demangle(f->name), &abi);
+            r = emit_function(fn, func_symbol(a), &image, demangle(f->name), &abi, &regs);
         } catch (const EmitError& e) {
             std::string why = e.what();
             for (char& ch : why)
