@@ -130,6 +130,8 @@ void load_process(GuestMemory& m, const recomp::Image& image, const std::string&
 // to the game folder's volume ("C:\..." to "/..."), relative paths stay
 // relative (the host working directory is the game folder).
 std::string host_path(const std::string& win);
+// Files the game is told do not exist: `f` gets the name as the game gives it.
+void on_file_missing(bool (*f)(const std::string& name));
 // A REG_DWORD the game reads when it has not written one itself (a port's
 // defaults). `key` is a full path, "HKCU\\Software\\...".
 void registry_default_dword(const std::string& key, const std::string& name, uint32_t value);

@@ -13,6 +13,7 @@
 // directory becomes the game's folder.
 #include <CoreFoundation/CoreFoundation.h>
 #include <pthread.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -57,6 +58,16 @@ void select_input(bool pad_used, bool keys_used) {
     win32::wr(proxy + kSelected, want);
 }
 
+// SCIMITAR_SKIP_INTRO=1 (the launcher's "Skip intro videos"): the videos before
+// the title screen. The game goes on to the next one when it finds no file.
+bool intro_video(const std::string& name) {
+    const size_t slash = name.find_last_of("\\/");
+    const std::string file = slash == std::string::npos ? name : name.substr(slash + 1);
+    for (const char* v : {"UBI_LOGO.bik", "Ubisoft_Presents.bik", "Warning_Disclaimer.bik", "DemoIntro.bik"})
+        if (strcasecmp(file.c_str(), v) == 0) return true;
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -95,6 +106,8 @@ int main(int argc, char** argv) {
         fatal("cannot enter %s", win32::process().host_dir.c_str());
 
     win32::on_input_used(select_input);
+    if (const char* skip = std::getenv("SCIMITAR_SKIP_INTRO"); skip && *skip && std::string(skip) != "0")
+        win32::on_file_missing(intro_video);
 
     // The game creates its window and pumps its messages on an engine thread
     // while its main thread waits, and AppKit only works on the host main

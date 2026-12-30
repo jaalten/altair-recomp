@@ -87,11 +87,14 @@ std::shared_ptr<File> std_handle(int fd) {
 
 std::shared_ptr<File> file_of(uint32_t h) { return handle_as<File>(h); }
 
+bool (*g_missing)(const std::string&) = nullptr;
+
 }  // namespace
 
 }  // namespace scimitar::win32
 
 namespace scimitar::win32 {
+void on_file_missing(bool (*f)(const std::string& name)) { g_missing = f; }
 // Without completion ports (kernel32_acr.cpp) there is nothing to post.
 [[gnu::weak]] void overlapped_done(uint32_t, uint32_t, uint32_t) {}
 }  // namespace scimitar::win32
@@ -102,6 +105,11 @@ using namespace scimitar::win32;
 W32(kernel32, CreateFileA) {
     const std::string name = gstr(arg(c, 0));
     const uint32_t access = arg(c, 1), disposition = arg(c, 4);
+    if (g_missing && g_missing(name)) {
+        trace("CreateFileA(%s) = -1 (left out)", name.c_str());
+        set_last_error(2);  // ERROR_FILE_NOT_FOUND
+        return ret(c, 0xffffffffu, 7);
+    }
     const std::string path = host_path(name);
     int flags = (access & 0x40000000u) ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
     switch (disposition) {
