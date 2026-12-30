@@ -7,16 +7,13 @@ would not exist without it.**
 
 ## Features
 
-- **Play in 5K at 60 frames per second.** Razor-sharp at 5120x2880, and smooth even in the crowded market
-  of Damascus. (Tested on a 14-inch MacBook Pro with M2 Pro.)
-- **Plug in your controller and play.** The game uses the Mac's own controller support, over
-  Bluetooth or USB, and picks up your controller as soon as you touch it. Tested with a DualShock 4
-  (PlayStation 4); DualSense (PlayStation 5), Xbox and other controllers that macOS supports
-  are read in the same way and should work too. No vibration yet.
-- **Sound as its makers intended.** In the days of Windows XP, it took a sound card like Creative's to hear
-  this game's environmental audio (EAX): the echo of a stone corridor, the open air of a city. Later
-  versions of Windows lost it. Here it is back, rebuilt to stay close to the original hardware, and on
-  by default.
+- **5K at 60 fps**: 5120x2880, tested on a 14-inch MacBook Pro with M2 Pro. 60 is the cap, because the
+  game's physics misbehave above it. [How it got there](docs/AC1_PERFORMANCE.md).
+- **Controllers**: read through Apple's GameController framework, over Bluetooth or USB. Tested with a
+  DualShock 4. DualSense, Xbox and other pads that macOS supports take the same path, but are untested.
+  No vibration.
+- **EAX reverb**: the environmental audio that the original played through Creative sound cards on Windows
+  XP, reimplemented in software and tuned against Creative's own EAX effects. On by default.
 
 ## Where it comes from
 
