@@ -376,12 +376,24 @@ View view_of(uint32_t surface) {
 
 // ---- shaders ----
 
+// A program's parameters as copies of whole ranges of constant registers,
+// worked out at its first draw: they are the same at every draw.
+struct ConstantPlan {
+    struct Copy {
+        enum Kind : uint8_t { Registers, Bool, Literal } kind;
+        uint16_t to, from, count;  // vec4s; Bool: the bool register; Literal: the parameter
+    };
+    std::vector<Copy> copies;
+    bool made = false;
+};
+
 struct Compiled {
     bool ok = false;
     int id = 0;  // creation order (SCIMITAR_DUMP_SHADERS file number)
     int major = 0;  // shader model
     std::string arb;                          // the ARB program
     arb::Program fragment;                    // fragment programs: the MSL
+    std::unordered_map<const arb::Program*, ConstantPlan> plans;
     // Vertex programs: by extra varyings and the integer attributes (unsigned, signed).
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, arb::Program> vertex;
     std::map<int, int> bools;                 // bool register -> float register used for it
@@ -622,9 +634,17 @@ struct Cmd {
 
 // Commands from the game thread to the render thread: a frame, or the part
 // of one before a read-back.
+// Bytes that grow without being zeroed first: every one is written right after.
+template <typename T>
+struct Uninitialized : std::allocator<T> {
+    template <typename U> struct rebind { using other = Uninitialized<U>; };
+    template <typename U> void construct(U*) noexcept {}
+    template <typename U, typename... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
+};
+
 struct Batch {
     std::vector<Cmd> cmds;
-    std::vector<uint8_t> bytes;  // setVertexBytes/setFragmentBytes data
+    std::vector<uint8_t, Uninitialized<uint8_t>> bytes;  // setVertexBytes/setFragmentBytes data
     std::vector<std::function<void(id<MTLCommandBuffer>)>> runs;  // copies, present, read-back
     bool commit = false;
     uint64_t seq = 0;
@@ -724,17 +744,24 @@ uint64_t bits_of(const void* p, size_t n) {  // a short value's bytes as a key (
     uint64_t h = 0;
     if (n <= 8) return std::memcpy(&h, p, n), h;
     h = 1469598103934665603ull;
-    for (size_t k = 0; k < n; k++) h = (h ^ ((const uint8_t*)p)[k]) * 1099511628211ull;
+    for (size_t k = 0; k < n; k += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, (const uint8_t*)p + k, std::min<size_t>(8, n - k));
+        h = (h ^ v) * 0x9e3779b97f4a7c15ull, h ^= h >> 32;
+    }
     return h;
 }
 
-void record_bytes(Renderer* r, Op op, uint8_t index, const void* data, size_t n) {
-    std::vector<uint8_t>& b = r->batch->bytes;
+uint8_t* record_space(Renderer* r, Op op, uint8_t index, size_t n) {
+    auto& b = r->batch->bytes;
     const size_t off = (b.size() + 15) & ~(size_t)15;
     b.resize(off + n);
-    std::memcpy(b.data() + off, data, n);
     Cmd& c = record(r, op, index);
     c.u[0] = off, c.u[1] = n;
+    return b.data() + off;
+}
+void record_bytes(Renderer* r, Op op, uint8_t index, const void* data, size_t n) {
+    std::memcpy(record_space(r, op, index, n), data, n);
 }
 
 // Work done on the render thread's command buffer, outside a pass.
@@ -1394,26 +1421,48 @@ bool prepare(Device* d, const Streams& st) {
     // Constants.
     // A program's parameters from the constants (bool registers read as 0 or
     // 1 from the float registers that stand for them).
-    auto fill = [&](const arb::Program& p, const std::vector<float>& consts, const uint32_t* bools, Compiled* cc,
-                    std::vector<float>* out) {
-        if (cc->bool_of.empty()) {
-            int top = 0;
-            for (const auto& [b, f] : cc->bools) top = std::max(top, f + 1);
-            cc->bool_of.assign(top + 1, -1);
-            for (const auto& [b, f] : cc->bools) cc->bool_of[f] = (int8_t)b;
-        }
-        const std::vector<int8_t>& bool_of = cc->bool_of;
-        out->resize(4 * std::max<size_t>(1, p.params.size()));
-        for (size_t k = 0; k < p.params.size(); k++) {
-            const arb::ParamRef& ref = p.params[k];
-            float* v = &(*out)[4 * k];
-            if (ref.kind == arb::ParamRef::Literal) {
-                std::memcpy(v, ref.value, 16);
-                continue;
+    auto fill = [&](const arb::Program& p, const std::vector<float>& consts, const uint32_t* bools, Compiled* cc, Op op) {
+        if (p.params.empty()) return;
+        ConstantPlan& plan = cc->plans[&p];
+        if (!plan.made) {
+            plan.made = true;
+            if (cc->bool_of.empty()) {
+                int top = 0;
+                for (const auto& [b, f] : cc->bools) top = std::max(top, f + 1);
+                cc->bool_of.assign(top + 1, -1);
+                for (const auto& [b, f] : cc->bools) cc->bool_of[f] = (int8_t)b;
             }
-            const int reg = ref.index;
-            if ((size_t)reg < bool_of.size() && bool_of[reg] >= 0) v[0] = v[1] = v[2] = v[3] = bools[bool_of[reg]] ? 1.0f : 0.0f;
-            else std::memcpy(v, (size_t)(4 * reg + 4) <= consts.size() ? &consts[4 * reg] : consts.data(), 16);
+            const std::vector<int8_t>& bool_of = cc->bool_of;
+            using Copy = ConstantPlan::Copy;
+            for (size_t k = 0; k < p.params.size(); k++) {
+                const arb::ParamRef& ref = p.params[k];
+                const int reg = ref.index;
+                Copy c{Copy::Registers, (uint16_t)k, (uint16_t)reg, 1};
+                if (ref.kind == arb::ParamRef::Literal) c.kind = Copy::Literal, c.from = (uint16_t)k;
+                else if ((size_t)reg < bool_of.size() && bool_of[reg] >= 0) c.kind = Copy::Bool, c.from = (uint16_t)bool_of[reg];
+                else if ((size_t)(4 * reg + 4) > consts.size()) c.from = 0;
+                if (c.kind == Copy::Registers && !plan.copies.empty()) {
+                    Copy& l = plan.copies.back();
+                    if (l.kind == Copy::Registers && l.from + l.count == c.from) {
+                        l.count++;
+                        continue;
+                    }
+                }
+                plan.copies.push_back(c);
+            }
+        }
+        float* const out = (float*)record_space(r, op, 0, 16 * p.params.size());
+        for (const ConstantPlan::Copy& c : plan.copies) {
+            float* v = out + 4 * c.to;
+            switch (c.kind) {
+            case ConstantPlan::Copy::Registers: {
+                const float* from = consts.data() + 4 * c.from;
+                for (int k = 0; k < c.count; k++) std::memcpy(v + 4 * k, from + 4 * k, 16);
+                break;
+            }
+            case ConstantPlan::Copy::Bool: v[0] = v[1] = v[2] = v[3] = bools[c.from] ? 1.0f : 0.0f; break;
+            case ConstantPlan::Copy::Literal: std::memcpy(v, p.params[c.from].value, 16); break;
+            }
         }
     };
     // SCIMITAR_D3D_TRACE_FRAME=N: every draw of frame N, with its shaders,
@@ -1450,11 +1499,8 @@ bool prepare(Device* d, const Streams& st) {
     }
     const float hp[2] = {1.0f / std::max(vw, 1u), 1.0f / std::max(vh, 1u)};
     record_bytes(r, Op::VertexBytes, 29, hp, sizeof hp);
-    static thread_local std::vector<float> P;
-    fill(pv, d->vs_const, d->vs_bool, cv, &P);
-    if (!pv.params.empty()) record_bytes(r, Op::VertexBytes, 0, P.data(), P.size() * 4);
-    fill(cp->fragment, d->ps_const, d->ps_bool, cp, &P);
-    if (!cp->fragment.params.empty()) record_bytes(r, Op::FragmentBytes, 0, P.data(), P.size() * 4);
+    fill(pv, d->vs_const, d->vs_bool, cv, Op::VertexBytes);
+    fill(cp->fragment, d->ps_const, d->ps_bool, cp, Op::FragmentBytes);
     struct {
         float alpha_ref;
         float lod_bias[16];
