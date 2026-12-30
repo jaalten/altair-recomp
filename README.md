@@ -7,8 +7,8 @@ would not exist without it.**
 
 ## Features
 
-- **5K at 60 fps**: 5120x2880, tested on a 14-inch MacBook Pro with M2 Pro. 60 is the cap, because the
-  game's physics misbehave above it. [How it got there](docs/AC1_PERFORMANCE.md).
+- **5K at 60 fps**: tested on a 14-inch MacBook Pro with M2 Pro, on an external 5K monitor (5120x2880).
+  60 is the cap, because the game's physics misbehave above it. [How it got there](docs/AC1_PERFORMANCE.md).
 - **Controllers**: read through Apple's GameController framework, over Bluetooth or USB. Tested with a
   DualShock 4. DualSense, Xbox and other pads that macOS supports take the same path, but are untested.
   No vibration.
