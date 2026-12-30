@@ -2,13 +2,29 @@
 
 *Assassin's Creed* (2007) as a native app for Macs with Apple silicon.
 
-**This is a fork of [scimitar-recomp](https://github.com/T01iK/scimitar-recomp) by Anatoliy
-Shulika, and it would not exist without it.** That project brought *Assassin's Creed II* and
-*Brotherhood* back to the Mac by translating the games' own code into code for Apple silicon,
-and it built the translator, the Windows layer and the launcher used here. This fork takes one
-game further: the first one. Large parts of what makes it playable are the work of
-[xeij](https://github.com/xeij), who offered them to scimitar-recomp as pull requests. If you
-want to play AC2 or Brotherhood, go there.
+**A fork of [scimitar-recomp](https://github.com/T01iK/scimitar-recomp) by Anatoliy Shulika, and it
+would not exist without it.**
+
+## Features
+
+- **Play in 5K at 60 frames per second.** Razor-sharp at 5120x2880, and smooth even in the crowded market
+  of Damascus. (Tested on a 14-inch MacBook Pro with M2 Pro.)
+- **Plug in your controller and play.** The game uses the Mac's own controller support, over
+  Bluetooth or USB, and picks up your controller as soon as you touch it. Tested with a DualShock 4
+  (PlayStation 4); DualSense (PlayStation 5), Xbox and other controllers that macOS supports
+  are read in the same way and should work too. No vibration yet.
+- **Sound as its makers intended.** In the days of Windows XP, it took a sound card like Creative's to hear
+  this game's environmental audio (EAX): the echo of a stone corridor, the open air of a city. Later
+  versions of Windows lost it. Here it is back, rebuilt to stay close to the original hardware, and on
+  by default.
+
+## Where it comes from
+
+scimitar-recomp brought *Assassin's Creed II* and *Brotherhood* back to the Mac by translating the
+games' own code into code for Apple silicon, and it built the translator, the Windows layer and the
+launcher used here. This fork takes one game further: the first one. Large parts of what makes it
+playable are the work of [xeij](https://github.com/xeij), who offered them to scimitar-recomp as pull
+requests. If you want to play AC2 or Brotherhood, go there.
 
 > **Beta.** The game saves, runs smoothly and has been stable from the start into Damascus,
 > but we have not played it to the end. See [what works](#what-works).
@@ -122,7 +138,7 @@ and attach the log.
 **Not a bug:** people in the Animus menus and some early scenes have no faces. The original does
 that too.
 
-## What this fork adds
+## What this fork adds to scimitar-recomp
 
 `main` gets one tested improvement per commit, so
 [its history](https://github.com/jaalten/altair-recomp/commits/main) is the full list. In short:
